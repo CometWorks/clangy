@@ -4,7 +4,11 @@
 - Releases (portable, extract into its own folder, the folder is cleaned on update): https://github.com/SpaceGT/Pulsar/releases/latest
 - Windows installer that also sets up Steam: https://github.com/StarCpt/Pulsar-Installer
 - Executables: `Legacy` runs SE1 on .NET Framework 4.8, `Interim` runs SE1 on .NET 10, `Modern` runs SE2 on .NET 10. `-h` lists the options. On Linux `Interim` and `Modern` run natively, no Wine needed. `Legacy` runs only on Windows or under Proton.
-- Steam launch options: `[PulsarPath] %command% [Args]` on Windows and Linux. With Proton: `bash -c 'exec "${@:0:$#}" [PulsarPath] "${@:$#}" [Args]' %command%`
+- Steam launch options, with `[PulsarPath]` the full path to the Pulsar executable and `[Args]` optional Pulsar arguments:
+  - Windows: `[PulsarPath] %command% [Args]`, where `[PulsarPath]` ends in `Legacy.exe` or `Interim.exe` (SE1) or `Modern.exe` (SE2).
+  - Native Linux: `[PulsarPath] %command% [Args]`, where `[PulsarPath]` ends in `Interim.bin` (SE1) or `Modern.bin` (SE2).
+  - Proton: `bash -c 'exec "${@:0:$#}" [PulsarPath] "${@:$#}" [Args]' %command%`, where `[PulsarPath]` ends in `Legacy.exe` or `Interim.exe` (SE1) or `Modern.exe` (SE2). Proton runs only the Windows build, never a `.bin`. Example for SE1 on .NET 10: `bash -c 'exec "${@:0:$#}" /path/to/Pulsar/Interim.exe "${@:$#}"' %command%`
+  - When you give a launch option, write the line out with the right executable for the player's platform instead of the `[PulsarPath]` placeholder.
 - Developer options: `-skipintro -nosplash -sources`. `-sources` enables the Sources dialog for local "dev" folders.
 
 ## Dedicated servers (SE1)
