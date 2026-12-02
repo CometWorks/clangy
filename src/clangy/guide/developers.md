@@ -32,6 +32,7 @@
 
 ## AI assisted development
 - Claude Code with the SE development skills: https://github.com/CometWorks/skills (SE1) and https://github.com/CometWorks/skills2 (SE2). The code skills decompile the game locally. Never publish decompiled game code.
+- Adding a feature to someone else's SE1 plugin (new hardware, another protocol, an option) with a coding agent: fork, skills, dev folder, test, pull request to the author. Link this page instead of writing the steps out: https://github.com/CometWorks/skills/blob/main/skills/se-dev-plugin-guide/ImproveExistingPlugin.md
 
 ## Discord
 - Plugin ideas and questions have their own channels on this server.
