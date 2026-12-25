@@ -124,6 +124,8 @@ Clangy acts only in listed channels. The Discord permission overwrites must matc
 | `game` | none | `se1` or `se2` if the channel is about one game. |
 | `prompt` | `""` | Extra instructions appended to the system prompt for this channel. |
 
+Clangy replies in English unless a user asks for another language or the thread or channel specifies one. The model sees the thread title but doesn't get the parent channel's name. For a channel like `#support-german`, set `prompt = "Reply in German by default."` in its `[[channels]]` block.
+
 ## Plugin support
 
 A plugin's hub entry may say how its author wants to be reached when Clangy can't answer a question about the plugin. Clangy finds the entry by the `<RepoId>` (or `<Id>`) `owner/repo` and reads the files again when they change. Pulsar ignores elements it doesn't know. The model calls `contact_author` with a severity:
