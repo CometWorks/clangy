@@ -23,7 +23,7 @@
 - The templates' `AGENTS.md` has best practices, useful for humans too.
 - Build and test locally either from the IDE (the build copies the DLL to `%AppData%\Pulsar\Legacy\Local`) or with a dev folder in Pulsar's Sources dialog. Test with a dev folder before every release, since Pulsar must be able to build the plugin itself.
 - An `Interim` folder next to `Legacy` in the Pulsar folder keeps separate profiles for .NET 10 testing.
-- Release: fill in the plugin's XML file and open a PR adding it to the `Plugins` folder of https://github.com/StarCpt/PluginHub . A human reviews the source, so it takes a while. Updates go the same way.
+- Release: fill in the plugin's XML file and open a PR adding it to the `Plugins` folder of https://github.com/CometWorks/se1-pulsar-hub . A human reviews the source, so it takes a while. Updates go the same way.
 - Client-only workshop mods can be registered too: copy `SampleMod.xml` from the PluginHub root into `Plugins/Mods`, fill it in, test with a local hub, then open a PR. Check the mod isn't already registered first.
 - Harmony (patching): https://harmony.pardeike.net/api/index.html
 - Krafs Publicizer: https://github.com/krafs/Publicizer
