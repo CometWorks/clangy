@@ -133,7 +133,7 @@ class TasksConfig(Strict):
     notes_bucket: str = "Notes"
     """The Kanban bucket new notes go into."""
     first_number: int = 1
-    """The lowest DIS number a new ticket gets, e.g. to continue the workspace's numbers in an empty project."""
+    """Clangy refuses to assign a DIS number below this project index."""
     max_file_bytes: int = 20 * 1000**2
     """The server's attachment limit (Vikunja's `files.maxsize`)."""
     gzip_min_bytes: int = 100 * 1024

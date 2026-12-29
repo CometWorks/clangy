@@ -4,7 +4,7 @@ import pytest
 
 from clangy.config import TasksConfig
 from clangy.store import Store, StoreError, frontmatter
-from clangy.tracker import Tracker, header_html, parse_header, to_text
+from clangy.tracker import Tracker, TrackerError, header_html, parse_header, to_text
 from tests.fakes import FakeVikunja
 
 THREAD = "https://discord.com/channels/1/1015"
@@ -22,31 +22,121 @@ def tracker(vikunja, tmp_path):
     return Tracker(TasksConfig(url=vikunja.url, project=8, api_key="key"), tmp_path / "tickets", tmp_path / "notes")
 
 
-def test_create_numbers_after_the_highest_ticket_and_keeps_files(tracker, vikunja, tmp_path):
+def test_ticket_uses_project_index_after_note_and_deletion_and_keeps_files(tracker, vikunja, tmp_path):
+    vikunja.last_index = 29
     vikunja.add("DIS-0030: Old crash", done=True)
-    vikunja.add("Not a ticket of Clangy's")
+    assert tracker.create("note", "Finding", "Body", {}) == "N-0001"
+    deleted = vikunja.add("Deleted")
+    del vikunja.tasks[deleted["id"]]
     log = tmp_path / "1015-info.log"
     log.write_bytes(b"log data")
     meta = {"thread": THREAD, "game": "se1"}
     doc_id = tracker.create(
         "ticket", "Crash\non load", "## Summary\n\nIt *crashes*.", meta, [(log, "Pulsar log (posted)")]
     )
-    assert doc_id == "DIS-0031"
-    task = vikunja.tasks[3]
-    assert task["title"] == "DIS-0031: Crash on load"
+    task = vikunja.tasks[4]
+    assert task["index"] == 33 and doc_id == "DIS-0033"
+    assert task["title"] == "DIS-0033: Crash on load"
     assert [l["title"] for l in task["labels"]] == ["se1"]
-    assert vikunja.uploads == [(3, "1015-info.log", b"log data")]
+    assert vikunja.uploads == [(4, "1015-info.log", b"log data")]
     assert "<h2>Summary</h2>" in task["description"] and "<em>crashes</em>" in task["description"]
     assert vikunja.auth == {"Bearer key"}
-    meta = frontmatter((tmp_path / "tickets" / "DIS-0031.md").read_text())[0]
+    meta = frontmatter((tmp_path / "tickets" / "DIS-0033.md").read_text())[0]
     assert meta["thread"] == THREAD and meta["game"] == "se1" and meta["status"] == "open"
-    assert meta["url"] == f"{vikunja.url}/tasks/3"
+    assert meta["url"] == f"{vikunja.url}/tasks/4"
     assert (tmp_path / "tickets" / "completed" / "DIS-0030.md").exists()
 
 
-def test_first_number_starts_an_empty_project(tracker, vikunja):
+def test_first_number_is_a_floor_not_an_offset(tracker, vikunja):
     tracker.config.first_number = 7
-    assert tracker.create("ticket", "Crash", "Body", {}) == "DIS-0007"
+    with pytest.raises(TrackerError, match="below first_number 7"):
+        tracker.create("ticket", "Crash", "Body", {})
+    assert not vikunja.tasks[1]["title"].startswith("DIS-")
+    tracker.config.first_number = 1
+    assert tracker.create("ticket", "Crash", "Body", {}) == "DIS-0001"
+    assert len(vikunja.tasks) == 1
+
+
+def test_ticket_cannot_take_a_closed_tickets_number(tracker, vikunja, caplog):
+    old = vikunja.add("DIS-0002: Old crash", done=True)
+    for _ in range(2):
+        with pytest.raises(TrackerError, match="DIS-0002 already"):
+            tracker.create("ticket", "New crash", "Body", {"thread": THREAD})
+    assert len(vikunja.tasks) == 2
+    assert vikunja.tasks[1] == old and not vikunja.tasks[2]["title"].startswith("DIS-")
+    assert "DIS-0002" in caplog.text and "/tasks/2" in caplog.text
+
+
+def test_failed_title_update_resumes_after_restart(tracker, vikunja, monkeypatch, caplog, tmp_path):
+    def fail(*args, **kwargs):
+        raise TrackerError("offline")
+
+    monkeypatch.setattr(tracker, "update", fail)
+    meta = {"thread": THREAD, "game": "se1"}
+    with pytest.raises(TrackerError, match="offline"):
+        tracker.create("ticket", "Crash", "Body", meta)
+    assert "/tasks/1" in caplog.text and "DIS-0001" in caplog.text
+    assert not vikunja.tasks[1]["title"].startswith("DIS-")
+    caplog.clear()
+    restarted = Tracker(tracker.config, tracker.tickets_mirror, tracker.notes_mirror)
+    assert restarted.refresh() == 0
+    assert "/tasks/1" in caplog.text
+    with pytest.raises(TrackerError, match="awaiting its DIS number"):
+        restarted.create("ticket", "Reworded crash", "Body", meta)
+    assert restarted.create("ticket", "Crash", "Body", meta) == "DIS-0001"
+    assert len(vikunja.tasks) == 1
+    assert vikunja.tasks[1]["title"] == "DIS-0001: Crash"
+    assert [label["title"] for label in vikunja.tasks[1]["labels"]] == ["se1"]
+    assert (tmp_path / "tickets" / "DIS-0001.md").exists()
+
+
+def test_title_update_committed_but_response_lost(tracker, vikunja, monkeypatch):
+    update = tracker.update
+
+    def lose_response(*args, **kwargs):
+        update(*args, **kwargs)
+        raise TrackerError("timeout")
+
+    monkeypatch.setattr(tracker, "update", lose_response)
+    assert tracker.create("ticket", "Crash", "Body", {}) == "DIS-0001"
+    assert len(vikunja.tasks) == 1 and vikunja.tasks[1]["title"] == "DIS-0001: Crash"
+
+
+def test_retry_after_losing_both_update_and_confirmation_responses(tracker, vikunja, monkeypatch):
+    api = tracker.api
+
+    def disconnect(method, path, *args, **kwargs):
+        response = api(method, path, *args, **kwargs)
+        if path == "/tasks/1" and vikunja.tasks[1]["title"].startswith("DIS-"):
+            raise TrackerError("disconnected")
+        return response
+
+    meta = {"thread": THREAD}
+    with monkeypatch.context() as patch:
+        patch.setattr(tracker, "api", disconnect)
+        with pytest.raises(TrackerError, match="disconnected"):
+            tracker.create("ticket", "Crash", "Body", meta)
+    with pytest.raises(TrackerError, match="DIS-0001 is already open"):
+        tracker.create("ticket", "Crash", "Body", meta)
+    assert len(vikunja.tasks) == 1
+    assert tracker.create("ticket", "Crash", "Body", {"thread": THREAD + "2"}) == "DIS-0002"
+    vikunja.tasks[1]["done"] = True
+    assert tracker.create("ticket", "Crash", "Body", meta) == "DIS-0003"
+
+
+def test_missing_index_leaves_a_recoverable_task(tracker, vikunja, monkeypatch):
+    create = tracker._create_task
+
+    def without_index(*args):
+        task = create(*args)
+        del task["index"]
+        return task
+
+    monkeypatch.setattr(tracker, "_create_task", without_index)
+    with pytest.raises(TrackerError, match="invalid project index"):
+        tracker.create("ticket", "Crash", "Body", {})
+    assert tracker.create("ticket", "Crash", "Body", {}) == "DIS-0001"
+    assert len(vikunja.tasks) == 1
 
 
 def test_reports_go_to_open_tickets_only(tracker, vikunja):
@@ -125,7 +215,7 @@ def test_notes_are_tasks_with_the_note_label_linked_to_the_tickets_they_name(tra
     assert "related: DIS-0017\n" in text and "status:" not in text
     assert "related: N-0024\n" in (tmp_path / "tickets" / "DIS-0017.md").read_text()
     assert tracker.create("note", "Next", "Body", {}, first_number=1) == "N-0025"
-    assert tracker.create("ticket", "Crash", "Body", {}) == "DIS-0018"
+    assert tracker.create("ticket", "Crash", "Body", {}) == "DIS-0005"
 
 
 def test_large_text_is_gzipped_and_too_large_files_stop_the_write(tracker, vikunja, tmp_path):

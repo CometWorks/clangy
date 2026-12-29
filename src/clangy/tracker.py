@@ -5,6 +5,7 @@ Adapted from the Ticket Manager's `vklib.py`. Calls block, so the host runs them
 
 import gzip
 import html
+import http.client
 import json
 import logging
 import os
@@ -36,6 +37,7 @@ log = logging.getLogger(__name__)
 
 TITLE_RE = re.compile(r"^((DIS|N)-\d{4}): (.*)$", re.S)
 """A ticket or note: its id, the id's prefix and the title."""
+PENDING = "[Clangy pending DIS] "
 TICKET_REF_RE = re.compile(r"\bDIS-\d{4}\b")
 HEADER_RE = re.compile(r"<li>(\w+): (.*?)</li>")
 LINK_RE = re.compile(r'<a href="([^"]*)"[^>]*>.*?</a>', re.S)
@@ -141,12 +143,12 @@ class Tracker:
         try:
             with urllib.request.urlopen(request, timeout=self.config.timeout) as r:
                 raw = r.read()
+            return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")[:300]
             raise TrackerError(f"Vikunja {method} {path}: HTTP {e.code} {text}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as e:
             raise TrackerError(f"Vikunja {method} {path}: {e}") from None
-        return json.loads(raw) if raw else None
 
     def packed(self, data: bytes, name: str) -> tuple[bytes, str]:
         """The file as it is attached: gzipped if it's large text that compresses well, like a log."""
@@ -217,9 +219,11 @@ class Tracker:
         else:
             log.warning("Vikunja has no label %r", title)
 
-    def update(self, task_id: int, **fields) -> dict:
+    def update(self, task_id: int, *, expected_title: str | None = None, **fields) -> dict:
         # An update replaces the whole task, so it goes on top of the current one
         task = self.api("GET", f"/tasks/{task_id}")
+        if expected_title is not None and task["title"] != expected_title:
+            raise TrackerError("task title changed before update")
         task.update(fields)
         return self.api("POST", f"/tasks/{task_id}", task)
 
@@ -232,25 +236,20 @@ class Tracker:
     def create(
         self, kind: str, title: str, body: str, meta: dict[str, str], files: list[KeptFile] = (), first_number: int = 1
     ) -> str:
-        """Files a new ticket or note with the next free number and returns the id. A note is linked to the tickets
-        it names. `first_number` is the lowest number a note may get, after the workspace's own."""
+        """Files a ticket or note. The first_number argument reserves the workspace's note numbers."""
         title, body = _check_text(title, body)
         uploads = self.uploads(files)
-        prefix = "DIS" if kind == "ticket" else "N"
-        first = self.config.first_number if kind == "ticket" else first_number
         with self._lock:
-            taken = [
-                int(m[1].split("-")[1]) for t in self.tasks() if (m := TITLE_RE.match(t["title"])) and m[2] == prefix
-            ]
-            doc_id = f"{prefix}-{max(first, 1 + max(taken, default=0)):04d}"
+            tasks = self.tasks()
             description = header_html({"created": utc_now(), **meta}) + to_html(body)
             if uploads:
                 description += files_html(uploads)
-            task = self.api(
-                "PUT",
-                f"/projects/{self.config.project}/tasks",
-                {"title": f"{doc_id}: {title}", "description": description},
-            )
+            if kind == "ticket":
+                task, doc_id = self._create_ticket(tasks, title, description, meta.get("thread"))
+            else:
+                taken = [int(m[1][2:]) for t in tasks if (m := TITLE_RE.match(t["title"])) and m[2] == "N"]
+                doc_id = f"N-{max(first_number, 1 + max(taken, default=0)):04d}"
+                task = self._create_task(f"{doc_id}: {title}", description)
             self._ids[doc_id] = task["id"]
             # The document exists now; a failure would only make the model create it again
             try:
@@ -265,6 +264,53 @@ class Tracker:
                 log.error("%s is created without its labels, files or links: %s", doc_id, e)
             self._refresh_after_write()
         return doc_id
+
+    def _create_task(self, title: str, description: str) -> dict:
+        return self.api("PUT", f"/projects/{self.config.project}/tasks", {"title": title, "description": description})
+
+    def _pending_ticket(self, tasks: list[dict], title: str, thread: str | None) -> dict | None:
+        for task in tasks:
+            if parse_header(task.get("description") or "").get("thread") != thread:
+                continue
+            current = task["title"]
+            if current == PENDING + title:
+                return task
+            if thread and current.startswith(PENDING):
+                raise TrackerError(f"This thread already has a ticket awaiting its DIS number at /tasks/{task['id']}")
+            numbered = TITLE_RE.match(current)
+            if numbered and numbered[2] == "DIS" and numbered[3] == title and not task["done"]:
+                raise TrackerError(f"{numbered[1]} is already open for this title and thread. Use ticket_add_report.")
+        return None
+
+    def _create_ticket(self, tasks: list[dict], title: str, description: str, thread: str | None) -> tuple[dict, str]:
+        pending = PENDING + title
+        task = self._pending_ticket(tasks, title, thread) or self._create_task(pending, description)
+        task_id, index = task["id"], task.get("index")
+        doc_id = "DIS number"
+        try:
+            if type(index) is not int or not 1 <= index <= 9999:
+                raise TrackerError(f"invalid project index {index!r}")
+            doc_id = f"DIS-{index:04d}"
+            if index < self.config.first_number:
+                raise TrackerError(f"index below first_number {self.config.first_number}")
+            if any(re.match(rf"^DIS-0*{index}\b", t["title"]) for t in tasks):
+                raise TrackerError(f"{doc_id} already appears in a task title")
+            self._set_ticket_title(task_id, pending, f"{doc_id}: {title}")
+        except TrackerError as e:
+            message = f"Ticket exists at {self.url}/tasks/{task_id}, could not confirm {doc_id}: {e}"
+            log.error("%s", message)
+            raise TrackerError(message) from e
+        return task, doc_id
+
+    def _set_ticket_title(self, task_id: int, pending: str, final: str) -> None:
+        try:
+            updated = self.update(task_id, expected_title=pending, title=final)
+            if not updated or updated.get("title") != final:
+                raise TrackerError("Vikunja did not confirm the new title")
+        except TrackerError:
+            # The POST may have succeeded even if its response never arrived.
+            if self.api("GET", f"/tasks/{task_id}")["title"] != final:
+                raise
 
     def move_to_bucket(self, task_id: int, title: str) -> None:
         """Moves the task into the bucket of that title on the project's Kanban board."""
@@ -346,7 +392,14 @@ class Tracker:
 
     def _refresh(self) -> None:
         # Files are replaced one by one: a running sandbox has the folders themselves mounted
-        tasks = [(m[1], m[3], t) for t in self.tasks() if (m := TITLE_RE.match(t["title"]))]
+        tasks = []
+        for task in self.tasks():
+            if m := TITLE_RE.match(task["title"]):
+                tasks.append((m[1], m[3], task))
+            elif task["title"].startswith(PENDING):
+                log.error(
+                    "Ticket awaiting its DIS number at %s/tasks/%s (index %s)", self.url, task["id"], task.get("index")
+                )
         for folder in (self.tickets_mirror, *(self.tickets_mirror / c for c in CLOSED), self.notes_mirror):
             folder.mkdir(parents=True, exist_ok=True)
         written = set()
