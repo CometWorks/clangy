@@ -1153,8 +1153,8 @@ class Clangy:
                 return f"Created {doc_id}."
             case "ticket_add_report":
                 files = self._kept_files(conv, params.get("files") or [])
-                self.store.add_report(params["id"], params["body"], meta, files, by)
-                return f"Added the report to {params['id']}."
+                resolved = self.store.add_report(params["id"], params["body"], meta, files, by)
+                return f"Added the report to {resolved or params['id']}."
         raise ToolError(f"unknown tool: {name}")
 
     def _contact_author(self, conv: Conversation, repo: str, severity: str, reason: str) -> str:
@@ -1400,7 +1400,7 @@ class Clangy:
             path.unlink()
 
     async def _send_post(self, name: str, meta: dict[str, str], body: str) -> None:
-        ticket_ids, url = self._post_thread(meta.get("to", "").strip())
+        ticket_ids, url = await asyncio.to_thread(self._post_thread, meta.get("to", "").strip())
         thread_id = int(url.rsplit("/", 1)[-1])
         parent = await self.chat.thread_parent(thread_id)
         if parent is None or self.config.channel(parent) is None:
@@ -1459,7 +1459,8 @@ class Clangy:
         for ticket_id in ticket_ids:
             line = f"{utc_now()}: Clangy {', and '.join(done)}"
             subject = f"Post {name} in the thread of {ticket_id}" if body else f"React to the thread of {ticket_id}"
-            await asyncio.to_thread(self.store.log_work, ticket_id, line, subject, {"thread": url})
+            target = f"vikunja:{ticket_id}" if self.store.tracker else ticket_id
+            await asyncio.to_thread(self.store.log_work, target, line, subject, {"thread": url})
         if error is not None:
             raise RuntimeError(f"posted {meta['message']}, but the reaction failed: {error}")
 
@@ -1479,7 +1480,17 @@ class Clangy:
     def _post_thread(self, to: str) -> tuple[list[str], str]:
         """The tickets and the link of the thread a post goes to: a ticket's, or one Clangy has a conversation,
         record or ticket of."""
-        threads = self.store.ticket_threads()
+        if self.store.tracker:
+            project = self.store.tracker.project()
+            if not to.isdigit():
+                to, _ = project.ticket(to)
+            threads = {
+                key: entry.meta["thread"]
+                for key, entry in project.docs.items()
+                if entry.kind == "ticket" and entry.meta.get("thread")
+            }
+        else:
+            threads = self.store.ticket_threads()
         if to.startswith("DIS-"):
             if to not in threads:
                 raise PostRefused(f"no ticket {to} with a thread")

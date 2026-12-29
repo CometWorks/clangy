@@ -15,7 +15,7 @@ from pathlib import Path
 
 from clangy.config import Config
 from clangy.store import CLOSED, frontmatter
-from clangy.tracker import PRIORITIES, TITLE_RE, Tracker, header_html, to_html
+from clangy.tracker import PRIORITIES, Tracker, header_html, to_html
 
 DATE = "2026-10-17"
 
@@ -76,8 +76,11 @@ def migrate_ticket(tracker: Tracker, workspace: Path, notes: dict[str, Path], pa
     if dry_run:
         return
     origin = path.relative_to(workspace)
-    markup = header_html(fields) + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
-    task_id = create(tracker, f"{doc_id}: {fields['title']}", markup + to_html(description))
+    markup = (
+        header_html({**fields, "kind": "ticket", "source_id": doc_id})
+        + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
+    )
+    task_id = create(tracker, fields["title"], markup + to_html(description))
     for label in [fields.get("game", "")] + ([tracker.config.canceled_label] if status == "canceled" else []):
         if label:
             tracker.label(task_id, label)
@@ -108,8 +111,11 @@ def migrate_note(tracker: Tracker, workspace: Path, note_id: str, main: Path, na
     if dry_run:
         return
     origin = main.relative_to(workspace)
-    markup = header_html(fields) + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
-    task_id = create(tracker, f"{note_id}: {fields['title']}", markup + to_html(body))
+    markup = (
+        header_html({**fields, "kind": "note", "source_id": note_id})
+        + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
+    )
+    task_id = create(tracker, fields["title"], markup + to_html(body))
     for label in (fields.get("game", ""), tracker.config.note_label):
         if label:
             tracker.label(task_id, label)
@@ -118,7 +124,7 @@ def migrate_note(tracker: Tracker, workspace: Path, note_id: str, main: Path, na
             task_id, f"<p>Not attached, too large: {', '.join(skipped)}. They stay in {origin.parent}/.</p>"
         )
     tracker.move_to_bucket(task_id, tracker.config.notes_bucket)
-    tracker.relate_mentions(task_id, " ".join([body, fields.get("ticket", ""), *naming]))
+    tracker.relate(task_id, tracker.project().mentions(" ".join([body, fields.get("ticket", ""), *naming])))
     print(f"  -> task {task_id}", flush=True)
 
 
@@ -149,7 +155,8 @@ def main() -> None:
         raise SystemExit("the config has no [tasks]")
     workspace = config.workspace_dir or config.data_dir / "workspace"
     tracker = Tracker(config.tasks, config.data_dir / "tickets", config.data_dir / "notes")
-    present = {m[1] for t in tracker.tasks() if (m := TITLE_RE.match(t["title"]))}
+    project = tracker.project()
+    present = set(project.aliases) | {entry.meta.get("source_id", key) for key, entry in project.docs.items()}
     notes = all_notes(workspace)
     tickets = workspace / "tickets"
     paths = sorted(

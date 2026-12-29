@@ -106,6 +106,14 @@ A note that holds a ticket's files becomes a comment on the ticket, the files it
 
 Notes go into the Kanban board's Notes bucket (id 36), apart from the tickets' To-Do, Doing and Done. The bucket has to exist; Clangy only moves tasks into it, and logs a warning if it's missing.
 
+### Switch existing tickets and notes to project indexes
+
+Run `.venv/bin/python scripts/migrate-project-ids.py --config ~/clangy.toml` for a read-only preview. It counts prefix removals, old ids, references in descriptions and overlaps between current and old numbers. The new tracker can read both formats.
+
+Before writing, wait for running answers and queued outbox posts to finish, stop Clangy and keep the backup outside the deployed copy and sandbox. With the new code installed, run the same command with `--apply ~/clangy-project-ids.json`. It saves the original and new titles and descriptions before the first update, then reads each task back. Rerun with the same backup to resume. To undo the changes, run with `--restore ~/clangy-project-ids.json`. Both operations stop on a conflicting edit.
+
+Check that the preview now reports zero changes. Start Clangy and verify its ticket and note mirrors against the project indexes. Historical comments, archive paths and the source files of the original import stay unchanged.
+
 ## Run
 
 Set `discord_token` in `~/clangy.toml` and the channels to serve. For the OpenRouter backends (the free models and the paid fallback) and Claude, uncomment them in `~/clangy.toml` and put the key into their `api_key`; the unit has no environment file. Then on the host:

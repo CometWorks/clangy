@@ -35,7 +35,7 @@ def test_migration_copies_tickets_notes_reports_and_work_logs(tmp_path, monkeypa
             monkeypatch.setattr(sys, "argv", ["migrate", "--config", str(config)])
             runpy.run_path(str(SCRIPT), run_name="__main__")
         titles = [t["title"] for t in vikunja.tasks.values()]
-        assert titles == ["DIS-0001: Crash", "DIS-0002: Dropped", "N-0002: Finding"]
+        assert titles == ["Crash", "Dropped", "Finding"]
         first, second, note = vikunja.tasks[1], vikunja.tasks[2], vikunja.tasks[3]
         assert first["done"] and second["done"] and [l["title"] for l in second["labels"]] == ["cancelled"]
         assert "<li>notes: N-0001</li>" in first["description"] and "<h2>Summary</h2>" in first["description"]
@@ -47,12 +47,12 @@ def test_migration_copies_tickets_notes_reports_and_work_logs(tmp_path, monkeypa
         assert report.startswith("<p><strong>Report</strong></p>") and "Same here" in report
         assert "Fixed in Bugfixes 1.7.0" in work_log
         assert not note["done"] and [l["title"] for l in note["labels"]] == ["se2", "note"]
-        assert [x["id"] for x in note["related_tasks"]["related"]] == [2, 1]
+        assert [x["id"] for x in note["related_tasks"]["related"]] == [1, 2]
         assert vikunja.bucket_of == {3: 36}
         tracker = Tracker(TasksConfig(url=vikunja.url, project=8, api_key="key"), tmp_path / "tickets", tmp_path / "n")
         assert tracker.ticket_threads() == {"DIS-0001": "https://discord.com/channels/1/1015"}
         assert (tmp_path / "tickets" / "canceled" / "DIS-0002.md").exists()
-        assert (tmp_path / "notes" / "N-0002.md").exists()
+        assert (tmp_path / "notes" / "DIS-0003.md").exists()
     finally:
         vikunja.close()
 
@@ -86,3 +86,57 @@ def _multipart(name: str, content: bytes) -> bytes:
         + content
         + b"\r\n--b--\r\n"
     )
+
+
+def test_project_migration_is_resumable_and_reversible(tmp_path, monkeypatch):
+    import pytest
+    from clangy.tracker import TrackerError, header_html, parse_header
+
+    migrate = runpy.run_path(str(SCRIPT.with_name("migrate-project-ids.py")))["migrate"]
+    fake = FakeVikunja()
+    try:
+        tracker = Tracker(
+            TasksConfig(url=fake.url, project=8, api_key="test"), tmp_path / "tickets", tmp_path / "notes"
+        )
+        header = header_html({"created": "2026-10-17", "thread": "https://discord.com/channels/1/1"})
+        fake.add("N-0025: Diagnosis", header + "<p>notes/N-0025.md and DIS-0001</p>", labels=("note",))
+        fake.add("DIS-0001: Crash", header + "<p>See N-0025 and DIS-0002</p>", labels=("se1",))
+        fake.add("DIS-0002: Hang", header + "<p>DIS-0001</p>", done=True)
+        fake.add("Unrelated")
+        tracker.comment(2, "<p>Original DIS-0001</p>")
+        tracker.relate(2, {1})
+        original = tracker.tasks()
+        backup = tmp_path / "old.json"
+        migrate(tracker, None)
+        assert tracker.tasks() == original
+        api = tracker.api
+
+        def fail(method, path, *args, **kwargs):
+            if path == "/tasks/2" and method == "POST":
+                raise TrackerError("offline")
+            return api(method, path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tracker, "api", fail)
+            with pytest.raises(TrackerError, match="offline"):
+                migrate(tracker, backup)
+        assert backup.stat().st_mode & 0o777 == 0o600
+        assert fake.tasks[3]["title"] == "Hang"
+        migrate(tracker, backup)
+        migrate(tracker, backup)
+        assert [t["title"] for t in tracker.tasks()] == ["Diagnosis", "Crash", "Hang", "Unrelated"]
+        assert parse_header(fake.tasks[2]["description"])["renamed_from"] == "DIS-0001"
+        assert fake.tasks[2]["description"].endswith("<p>See DIS-0001 and DIS-0003</p>")
+        assert fake.tasks[1]["description"].endswith("<p>notes/N-0025.md and DIS-0002</p>")
+        assert tracker.refresh() == 3
+        assert "related: DIS-0001" in (tracker.tickets_mirror / "DIS-0002.md").read_text()
+        assert (tracker.notes_mirror / "DIS-0001.md").exists()
+        assert fake.comments[2][0]["comment"] == "<p>Original DIS-0001</p>"
+        fake.tasks[1]["title"] = "Manual edit"
+        with pytest.raises(TrackerError, match="changed since backup"):
+            migrate(tracker, backup, restore=True)
+        fake.tasks[1]["title"] = "Diagnosis"
+        migrate(tracker, backup, restore=True)
+        assert tracker.tasks() == original
+    finally:
+        fake.close()

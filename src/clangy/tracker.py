@@ -15,6 +15,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import markdown
@@ -36,12 +37,11 @@ from clangy.store import (
 log = logging.getLogger(__name__)
 
 TITLE_RE = re.compile(r"^((DIS|N)-\d{4}): (.*)$", re.S)
-"""A ticket or note: its id, the id's prefix and the title."""
-PENDING = "[Clangy pending DIS] "
-TICKET_REF_RE = re.compile(r"\bDIS-\d{4}\b")
+"""Only for reading tasks created before the project index migration."""
+TICKET_REF_RE = re.compile(r"\b(?:(?:vikunja|legacy):)?DIS-\d{4}\b")
 HEADER_RE = re.compile(r"<li>(\w+): (.*?)</li>")
 LINK_RE = re.compile(r'<a href="([^"]*)"[^>]*>.*?</a>', re.S)
-HEADER_KEYS = ("created", "thread", "game", "notes", "ticket", "renamed_from", "severity")
+HEADER_KEYS = ("kind", "source_id", "created", "thread", "game", "notes", "ticket", "renamed_from", "severity")
 """Frontmatter fields kept in the list at the top of a task's description."""
 PRIORITIES = {"low": 1, "medium": 2, "high": 3}
 
@@ -107,11 +107,81 @@ def bash_variable(name: str) -> str:
     return r.stdout.rsplit("\n", 1)[-1].strip()
 
 
-class Tracker:
-    """The tickets and notes of one Vikunja project. Titles start with the DIS or N id, which Clangy assigns.
+def project_id(task: dict) -> str:
+    index = task.get("index")
+    if type(index) is not int or not 1 <= index <= 9999:
+        raise TrackerError(f"Task {task['id']} has invalid project index {index!r}")
+    return f"DIS-{index:04d}"
 
-    Notes carry the note label and go into the Kanban board's notes bucket, out of the way of the tickets.
-    """
+
+@dataclass
+class Entry:
+    task: dict
+    title: str
+    kind: str
+    meta: dict[str, str]
+
+
+class Project:
+    """One project snapshot. A historical number can also be another task's current number."""
+
+    def __init__(self, tasks: list[dict], note_label: str):
+        self.docs: dict[str, Entry] = {}
+        self.aliases: dict[str, str] = {}
+        self.by_task: dict[int, str] = {}
+        for task in tasks:
+            title = task["title"]
+            meta = parse_header(task.get("description") or "")
+            kind = meta.get("kind")
+            old = TITLE_RE.match(title) if not kind else None
+            if old:
+                title = old[3]
+                kind = "note" if old[2] == "N" else "ticket"
+            if any(label["title"] == note_label for label in task.get("labels") or []):
+                kind = "note"
+            if kind not in ("ticket", "note"):
+                continue
+            key = project_id(task)
+            if key in self.docs:
+                raise TrackerError(f"Duplicate project index {key}")
+            if old and old[1] != key:
+                meta["renamed_from"] = old[1]
+            alias = meta.get("renamed_from", "")
+            if re.fullmatch(r"(?:DIS|N)-\d{4}", alias) and alias != key:
+                if alias in self.aliases:
+                    raise TrackerError(f"Duplicate historical id {alias}")
+                self.aliases[alias] = key
+            self.docs[key] = Entry(task, title, kind, meta)
+            self.by_task[task["id"]] = key
+
+    def resolve(self, reference: str, thread: str = "") -> str | None:
+        mode, _, number = reference.rpartition(":")
+        if not TICKET_REF_RE.fullmatch(reference):
+            raise StoreError(f"not a ticket id: {reference}")
+        current = number if number in self.docs and mode != "legacy" else None
+        old = self.aliases.get(number) if mode != "vikunja" else None
+        if current and old:
+
+            def option(key: str) -> str:
+                entry = self.docs[key]
+                here = " (this thread)" if thread and entry.meta.get("thread") == thread else ""
+                return f"vikunja:{key} ({entry.kind}, {entry.title}){here}"
+
+            raise StoreError(f"Ambiguous {number}. Choose {option(current)} or {option(old)}.")
+        return current or old
+
+    def ticket(self, reference: str, thread: str = "") -> tuple[str, dict]:
+        key = self.resolve(reference, thread)
+        if not key or self.docs[key].kind != "ticket":
+            raise StoreError(f"no such ticket: {reference}")
+        return key, self.docs[key].task
+
+    def mentions(self, text: str) -> set[int]:
+        return {self.docs[key].task["id"] for ref in TICKET_REF_RE.findall(text) if (key := self.resolve(ref))}
+
+
+class Tracker:
+    """Tickets and notes share Vikunja's project index."""
 
     def __init__(self, config: TasksConfig, tickets_mirror: Path, notes_mirror: Path):
         self.config = config
@@ -120,8 +190,6 @@ class Tracker:
         self.notes_mirror = notes_mirror
         self._key: str | None = config.api_key
         self._lock = threading.RLock()
-        self._ids: dict[str, int] = {}
-        """DIS and N ids to Vikunja task ids, from the last refresh."""
         self._labels: dict[str, int] | None = None
 
     # HTTP
@@ -219,11 +287,9 @@ class Tracker:
         else:
             log.warning("Vikunja has no label %r", title)
 
-    def update(self, task_id: int, *, expected_title: str | None = None, **fields) -> dict:
+    def update(self, task_id: int, **fields) -> dict:
         # An update replaces the whole task, so it goes on top of the current one
         task = self.api("GET", f"/tasks/{task_id}")
-        if expected_title is not None and task["title"] != expected_title:
-            raise TrackerError("task title changed before update")
         task.update(fields)
         return self.api("POST", f"/tasks/{task_id}", task)
 
@@ -233,84 +299,51 @@ class Tracker:
 
     # Tickets
 
-    def create(
-        self, kind: str, title: str, body: str, meta: dict[str, str], files: list[KeptFile] = (), first_number: int = 1
-    ) -> str:
-        """Files a ticket or note. The first_number argument reserves the workspace's note numbers."""
+    def project(self) -> Project:
+        return Project(self.tasks(), self.config.note_label)
+
+    def create(self, kind: str, title: str, body: str, meta: dict[str, str], files: list[KeptFile] = ()) -> str:
         title, body = _check_text(title, body)
         uploads = self.uploads(files)
         with self._lock:
-            tasks = self.tasks()
-            description = header_html({"created": utc_now(), **meta}) + to_html(body)
+            project = self.project()
+            for key, entry in project.docs.items():
+                if (
+                    entry.kind == kind
+                    and entry.title == title
+                    and not entry.task["done"]
+                    and entry.meta.get("thread") == meta.get("thread")
+                ):
+                    raise TrackerError(f"{key} is already open for this title and thread.")
+            links = project.mentions(body) if kind == "note" else set()
+            description = header_html({"kind": kind, "created": utc_now(), **meta}) + to_html(body)
             if uploads:
                 description += files_html(uploads)
-            if kind == "ticket":
-                task, doc_id = self._create_ticket(tasks, title, description, meta.get("thread"))
-            else:
-                taken = [int(m[1][2:]) for t in tasks if (m := TITLE_RE.match(t["title"])) and m[2] == "N"]
-                doc_id = f"N-{max(first_number, 1 + max(taken, default=0)):04d}"
-                task = self._create_task(f"{doc_id}: {title}", description)
-            self._ids[doc_id] = task["id"]
-            # The document exists now; a failure would only make the model create it again
+            task = self.api(
+                "PUT", f"/projects/{self.config.project}/tasks", {"title": title, "description": description}
+            )
             try:
-                labels = [meta.get("game", "")] + ([self.config.note_label] if kind == "note" else [])
-                for label in filter(None, labels):
-                    self.label(task["id"], label)
+                doc_id = project_id(task)
+                if kind == "ticket" and task["index"] < self.config.first_number:
+                    raise TrackerError(f"{doc_id} is below first_number {self.config.first_number}")
+                if doc_id in project.docs or doc_id in project.aliases:
+                    raise TrackerError(f"{doc_id} already in use")
+            except TrackerError as e:
+                log.error("Created %s/tasks/%s: %s", self.url, task["id"], e)
+                raise
+            try:
+                if kind == "note":
+                    self.label(task["id"], self.config.note_label)
+                if game := meta.get("game"):
+                    self.label(task["id"], game)
                 self.attach(task["id"], uploads)
                 if kind == "note":
                     self.move_to_bucket(task["id"], self.config.notes_bucket)
-                    self.relate_mentions(task["id"], body)
+                    self.relate(task["id"], links)
             except TrackerError as e:
                 log.error("%s is created without its labels, files or links: %s", doc_id, e)
             self._refresh_after_write()
         return doc_id
-
-    def _create_task(self, title: str, description: str) -> dict:
-        return self.api("PUT", f"/projects/{self.config.project}/tasks", {"title": title, "description": description})
-
-    def _pending_ticket(self, tasks: list[dict], title: str, thread: str | None) -> dict | None:
-        for task in tasks:
-            if parse_header(task.get("description") or "").get("thread") != thread:
-                continue
-            current = task["title"]
-            if current == PENDING + title:
-                return task
-            if thread and current.startswith(PENDING):
-                raise TrackerError(f"This thread already has a ticket awaiting its DIS number at /tasks/{task['id']}")
-            numbered = TITLE_RE.match(current)
-            if numbered and numbered[2] == "DIS" and numbered[3] == title and not task["done"]:
-                raise TrackerError(f"{numbered[1]} is already open for this title and thread. Use ticket_add_report.")
-        return None
-
-    def _create_ticket(self, tasks: list[dict], title: str, description: str, thread: str | None) -> tuple[dict, str]:
-        pending = PENDING + title
-        task = self._pending_ticket(tasks, title, thread) or self._create_task(pending, description)
-        task_id, index = task["id"], task.get("index")
-        doc_id = "DIS number"
-        try:
-            if type(index) is not int or not 1 <= index <= 9999:
-                raise TrackerError(f"invalid project index {index!r}")
-            doc_id = f"DIS-{index:04d}"
-            if index < self.config.first_number:
-                raise TrackerError(f"index below first_number {self.config.first_number}")
-            if any(re.match(rf"^DIS-0*{index}\b", t["title"]) for t in tasks):
-                raise TrackerError(f"{doc_id} already appears in a task title")
-            self._set_ticket_title(task_id, pending, f"{doc_id}: {title}")
-        except TrackerError as e:
-            message = f"Ticket exists at {self.url}/tasks/{task_id}, could not confirm {doc_id}: {e}"
-            log.error("%s", message)
-            raise TrackerError(message) from e
-        return task, doc_id
-
-    def _set_ticket_title(self, task_id: int, pending: str, final: str) -> None:
-        try:
-            updated = self.update(task_id, expected_title=pending, title=final)
-            if not updated or updated.get("title") != final:
-                raise TrackerError("Vikunja did not confirm the new title")
-        except TrackerError:
-            # The POST may have succeeded even if its response never arrived.
-            if self.api("GET", f"/tasks/{task_id}")["title"] != final:
-                raise
 
     def move_to_bucket(self, task_id: int, title: str) -> None:
         """Moves the task into the bucket of that title on the project's Kanban board."""
@@ -325,25 +358,20 @@ class Tracker:
                     return
         log.warning("The Kanban board has no bucket %r", title)
 
-    def relate_mentions(self, task_id: int, text: str) -> None:
-        """Links the task to every ticket the text names."""
-        named = list(dict.fromkeys(TICKET_REF_RE.findall(text)))
-        if any(t not in self._ids for t in named):
-            self._refresh()
-        for ticket_id in named:
-            if (other := self._ids.get(ticket_id)) and other != task_id:
-                try:
-                    self.api("PUT", f"/tasks/{task_id}/relations", {"other_task_id": other, "relation_kind": "related"})
-                except TrackerError as e:
-                    if "HTTP 409" not in str(e):  # Linked already
-                        raise
+    def relate(self, task_id: int, others: set[int]) -> None:
+        for other in sorted(others - {task_id}):
+            try:
+                self.api("PUT", f"/tasks/{task_id}/relations", {"other_task_id": other, "relation_kind": "related"})
+            except TrackerError as e:
+                if "HTTP 409" not in str(e):
+                    raise
 
-    def add_report(self, ticket_id: str, body: str, meta: dict[str, str], files: list[KeptFile] = ()) -> None:
+    def add_report(self, ticket_id: str, body: str, meta: dict[str, str], files: list[KeptFile] = ()) -> str:
         """Adds a repeated report of the same problem to an open ticket, as a comment."""
         _, body = _check_text("report", body)
         uploads = self.uploads(files)
         with self._lock:
-            task = self._task(ticket_id)
+            ticket_id, task = self.project().ticket(ticket_id, meta.get("thread", ""))
             if task["done"]:
                 state = "canceled" if self._canceled(task) else "completed"
                 raise StoreError(
@@ -356,21 +384,17 @@ class Tracker:
             self.comment(task["id"], markup)
             self._refresh_after_write()
 
+        return ticket_id
+
     def log_work(self, ticket_id: str, line: str) -> None:
         with self._lock:
-            self.comment(self._task(ticket_id)["id"], f"<p><strong>Work log</strong></p><p>{html.escape(line)}</p>")
+            _, task = self.project().ticket(ticket_id)
+            self.comment(task["id"], f"<p><strong>Work log</strong></p><p>{html.escape(line)}</p>")
             self._refresh_after_write()
 
     def ticket_threads(self) -> dict[str, str]:
         """The thread link of every ticket in the mirror, open or closed."""
         return {p.stem: meta["thread"] for p in self._mirrored() if "thread" in (meta := frontmatter(p.read_text())[0])}
-
-    def _task(self, ticket_id: str) -> dict:
-        if ticket_id not in self._ids:
-            self._refresh()
-        if ticket_id not in self._ids:
-            raise StoreError(f"no such ticket: {ticket_id}")
-        return self.api("GET", f"/tasks/{self._ids[ticket_id]}")
 
     def _canceled(self, task: dict) -> bool:
         return any(l["title"] == self.config.canceled_label for l in task.get("labels") or [])
@@ -381,8 +405,7 @@ class Tracker:
         """Rewrites the mirrors from Vikunja and returns the number of tickets and notes. Keeps the old one if Vikunja can't be
         read."""
         with self._lock:
-            self._refresh()
-            return len(self._ids)
+            return self._refresh()
 
     def _refresh_after_write(self) -> None:
         try:
@@ -390,37 +413,43 @@ class Tracker:
         except TrackerError as e:
             log.warning("Tickets not refreshed: %s", e)
 
-    def _refresh(self) -> None:
-        # Files are replaced one by one: a running sandbox has the folders themselves mounted
-        tasks = []
-        for task in self.tasks():
-            if m := TITLE_RE.match(task["title"]):
-                tasks.append((m[1], m[3], task))
-            elif task["title"].startswith(PENDING):
-                log.error(
-                    "Ticket awaiting its DIS number at %s/tasks/%s (index %s)", self.url, task["id"], task.get("index")
-                )
+    def _refresh(self) -> int:
+        project = self.project()
         for folder in (self.tickets_mirror, *(self.tickets_mirror / c for c in CLOSED), self.notes_mirror):
             folder.mkdir(parents=True, exist_ok=True)
         written = set()
-        for doc_id, title, task in tasks:
-            if doc_id.startswith("N-"):
+        for doc_id, entry in project.docs.items():
+            task = entry.task
+            if entry.kind == "note":
                 path, status = self.notes_mirror / f"{doc_id}.md", None
             else:
                 status = "open" if not task["done"] else "canceled" if self._canceled(task) else "completed"
                 path = self.tickets_mirror / ("" if status == "open" else status) / f"{doc_id}.md"
-            write_file(path, self._document(doc_id, title, status, task))
+            write_file(path, self._document(doc_id, entry, status, project.by_task))
             written.add(path)
-        for path in [*self._mirrored(), *self.notes_mirror.glob("N-[0-9][0-9][0-9][0-9].md")]:
+        for path in [
+            *self._mirrored(),
+            *self.notes_mirror.glob("N-[0-9][0-9][0-9][0-9].md"),
+            *self.notes_mirror.glob("DIS-[0-9][0-9][0-9][0-9].md"),
+        ]:
             if path not in written:
                 path.unlink()
-        self._ids = {doc_id: task["id"] for doc_id, _, task in tasks}
+        return len(written)
 
-    def _document(self, doc_id: str, title: str, status: str | None, task: dict) -> str:
+    def _document(self, doc_id: str, entry: Entry, status: str | None, by_task: dict[int, str]) -> str:
+        task = entry.task
         description = task.get("description") or ""
-        meta = {"id": doc_id, "title": title, **parse_header(description), **({"status": status} if status else {})}
-        meta["url"] = f"{self.url}/tasks/{task['id']}"
-        related = sorted(x["title"].split(":", 1)[0] for x in (task.get("related_tasks") or {}).get("related") or [])
+        meta = {
+            **entry.meta,
+            "id": doc_id,
+            "kind": entry.kind,
+            "title": entry.title,
+            **({"status": status} if status else {}),
+        }
+        meta["url"] = f"{self.url}/tasks/{task.get('identifier') or task['id']}"
+        related = sorted(
+            by_task[x["id"]] for x in (task.get("related_tasks") or {}).get("related") or [] if x["id"] in by_task
+        )
         if related:
             meta["related"] = ", ".join(related)
         body = to_text(description.split("</ul>", 1)[1] if description.startswith("<ul>") else description)
