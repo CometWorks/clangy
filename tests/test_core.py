@@ -17,6 +17,7 @@ from clangy.core import Attachment, Clangy, Conversation, IncomingMessage
 from clangy.proxy import short_path
 from clangy.runner import RunResult, RunSpec
 from clangy.store import frontmatter
+from clangy.tracker import header_html
 from tests.fakes import FakeVikunja
 
 GUILD = 1
@@ -1545,7 +1546,7 @@ async def test_tickets_go_to_vikunja_when_configured(chat, config):
         await bot.on_message(forum_post(SE1_FORUM, 1170, "Crash", attachments=[attachment]))
         await bot.wait_idle()
         assert bot.run_agent.tool_results == [(200, {"text": "Created DIS-0001."})]
-        assert vikunja.tasks[1]["title"] == "DIS-0001: Crash on load"
+        assert vikunja.tasks[1]["title"] == "Crash on load"
         assert vikunja.uploads == [(1, "1170-info.log", b"log data")]
         work = bot.run_agent.specs[0].paths.work
         assert (work / "store" / "tickets").resolve() == (config.data_dir / "tickets").resolve()
@@ -1554,7 +1555,12 @@ async def test_tickets_go_to_vikunja_when_configured(chat, config):
         assert (work / "store" / "notes").resolve() == (config.data_dir / "notes").resolve()
 
         chat.parents[1170] = SE1_FORUM
-        queue(bot, "DIS-0001-fixed", "DIS-0001", "Fixed in Bugfixes 1.7.0.")
+        vikunja.add("DIS-0001: Older report", header_html({"thread": thread_url(1171)}))
+        queue(bot, "ambiguous", "DIS-0001", "Do not post")
+        await bot.send_posts()
+        assert "Ambiguous" in (bot.outbox / "failed" / "ambiguous.md").read_text()
+        assert not any(m.content and "Do not post" in m.content for m in chat.in_channel(1170))
+        queue(bot, "DIS-0001-fixed", "vikunja:DIS-0001", "Fixed in Bugfixes 1.7.0.")
         await bot.send_posts()
         [post] = [m for m in chat.in_channel(1170) if "Bugfixes" in m.content]
         [comment] = vikunja.comments[1]

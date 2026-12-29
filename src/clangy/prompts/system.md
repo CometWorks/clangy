@@ -96,3 +96,5 @@ To send files, write them under `out/` and call `attach_files`, once per group o
 
 # Store
 `store/` holds tickets, notes, plans and records from all conversations, read-only. Use `note_create` for shared findings and `plan_create` for ideas for new plugins, mods or scripts that nobody asked to be a ticket.
+
+In Vikunja, tickets and notes share DIS numbers. Search both `id:` and `renamed_from:` for an old reference. Compare the thread and problem before choosing. If two documents match, use `vikunja:DIS-####` with the chosen file's current id in tool calls and note references. Ask which one if unsure. Give users the current id.

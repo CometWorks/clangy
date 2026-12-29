@@ -2,9 +2,10 @@
 
     .venv/bin/python scripts/migrate-tickets-to-vikunja.py --config ~/clangy.toml [--dry-run]
 
-Run it before Clangy starts with `[tasks]` configured. Tickets go in DIS order, so the task index matches the number
-in an empty project. A note that holds a ticket's files becomes a comment on the ticket, with the files attached. The
-other notes become tasks of their own with the note label in the Notes bucket, linked to the tickets they name and the tickets naming them.
+Run before Clangy starts with `[tasks]` configured. The source_id field keeps the archive number for
+reruns and links even when Vikunja assigns a different index. A note holding a ticket's files becomes
+a comment with the files attached to the ticket. Other notes go in the Notes bucket with the note label
+and links to the tickets they name or that name them.
 Large compressible files are attached gzipped; files attached raw by an earlier run are swapped for gzipped copies.
 Tickets and notes already in Vikunja are skipped, so a failed run can be repeated. The workspace's files stay as they are.
 """
@@ -14,10 +15,10 @@ import re
 from pathlib import Path
 
 from clangy.config import Config
-from clangy.store import CLOSED, frontmatter
-from clangy.tracker import PRIORITIES, TITLE_RE, Tracker, header_html, to_html
+from clangy.store import CLOSED, frontmatter, utc_now
+from clangy.tracker import PRIORITIES, Project, Tracker, header_html, to_html
 
-DATE = "2026-10-17"
+DATE = utc_now()[:10]
 
 
 def sections(body: str) -> tuple[str, list[str], str]:
@@ -76,8 +77,11 @@ def migrate_ticket(tracker: Tracker, workspace: Path, notes: dict[str, Path], pa
     if dry_run:
         return
     origin = path.relative_to(workspace)
-    markup = header_html(fields) + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
-    task_id = create(tracker, f"{doc_id}: {fields['title']}", markup + to_html(description))
+    markup = (
+        header_html({**fields, "kind": "ticket", "source_id": doc_id})
+        + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
+    )
+    task_id = create(tracker, fields["title"], markup + to_html(description))
     for label in [fields.get("game", "")] + ([tracker.config.canceled_label] if status == "canceled" else []):
         if label:
             tracker.label(task_id, label)
@@ -101,6 +105,16 @@ def migrate_ticket(tracker: Tracker, workspace: Path, notes: dict[str, Path], pa
     print(f"  -> task {task_id}", flush=True)
 
 
+def archive_ids(project: Project) -> dict[str, int]:
+    # A note's project index can be the number of an unrelated workspace ticket.
+    ids = {alias: project.docs[key].task["id"] for alias, key in project.aliases.items()}
+    renamed = set(project.aliases.values())
+    for key, entry in project.docs.items():
+        if entry.kind == "ticket" and key not in renamed:
+            ids.setdefault(key, entry.task["id"])
+    return ids
+
+
 def migrate_note(tracker: Tracker, workspace: Path, note_id: str, main: Path, naming: list[str], dry_run: bool) -> None:
     fields, body = frontmatter(main.read_text())
     files = note_files(main)
@@ -108,8 +122,11 @@ def migrate_note(tracker: Tracker, workspace: Path, note_id: str, main: Path, na
     if dry_run:
         return
     origin = main.relative_to(workspace)
-    markup = header_html(fields) + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
-    task_id = create(tracker, f"{note_id}: {fields['title']}", markup + to_html(body))
+    markup = (
+        header_html({**fields, "kind": "note", "source_id": note_id})
+        + f"<p><em>Migrated from Clangy's workspace ({origin}) on {DATE}.</em></p>"
+    )
+    task_id = create(tracker, fields["title"], markup + to_html(body))
     for label in (fields.get("game", ""), tracker.config.note_label):
         if label:
             tracker.label(task_id, label)
@@ -118,7 +135,9 @@ def migrate_note(tracker: Tracker, workspace: Path, note_id: str, main: Path, na
             task_id, f"<p>Not attached, too large: {', '.join(skipped)}. They stay in {origin.parent}/.</p>"
         )
     tracker.move_to_bucket(task_id, tracker.config.notes_bucket)
-    tracker.relate_mentions(task_id, " ".join([body, fields.get("ticket", ""), *naming]))
+    ids = archive_ids(tracker.project())
+    refs = re.findall(r"\bDIS-\d{4}\b", " ".join([body, fields.get("ticket", ""), *naming]))
+    tracker.relate(task_id, {ids[ref] for ref in refs if ref in ids})
     print(f"  -> task {task_id}", flush=True)
 
 
@@ -149,7 +168,7 @@ def main() -> None:
         raise SystemExit("the config has no [tasks]")
     workspace = config.workspace_dir or config.data_dir / "workspace"
     tracker = Tracker(config.tasks, config.data_dir / "tickets", config.data_dir / "notes")
-    present = {m[1] for t in tracker.tasks() if (m := TITLE_RE.match(t["title"]))}
+    present = archive_ids(tracker.project())
     notes = all_notes(workspace)
     tickets = workspace / "tickets"
     paths = sorted(
@@ -161,7 +180,6 @@ def main() -> None:
     for path in paths:
         if path.stem not in present:
             migrate_ticket(tracker, workspace, notes, path, args.dry_run)
-    tracker.refresh()  # The tickets' task ids, for the notes' links
     for note_id, main in notes.items():
         if note_id not in holding and note_id not in present:
             naming = [t for t, text in texts.items() if re.search(rf"\b{note_id}\b", text)]

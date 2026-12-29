@@ -161,7 +161,7 @@ class Store:
         `by` is the user who asked for it, for the history.
         """
         if kind in ("ticket", "note") and self.tracker is not None:
-            return self.tracker.create(kind, title, body, meta, files, first_number=self._next_number("note"))
+            return self.tracker.create(kind, title, body, meta, files)
         title, body = _check_text(title, body)
         self.history.commit("Changes made outside Clangy")
         if kind != "ticket":
@@ -175,12 +175,12 @@ class Store:
 
     def add_report(
         self, ticket_id: str, body: str, meta: dict[str, str], files: list[KeptFile] = (), by: str = ""
-    ) -> None:
+    ) -> str | None:
         """Adds a repeated report of the same problem to an open ticket, above the work log (the tracker: a comment)."""
-        if not ID_RE.match(ticket_id) or not ticket_id.startswith("DIS-"):
-            raise StoreError(f"not a ticket id: {ticket_id}")
         if self.tracker is not None:
             return self.tracker.add_report(ticket_id, body, meta, files)
+        if not ID_RE.match(ticket_id) or not ticket_id.startswith("DIS-"):
+            raise StoreError(f"not a ticket id: {ticket_id}")
         tickets = self.root / "tickets"
         path = tickets / f"{ticket_id}.md"
         if not path.exists():
