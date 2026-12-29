@@ -1,4 +1,4 @@
-"""How to reach a plugin's author, from the <Support> element of its PluginHub entry."""
+"""How to reach a plugin's author, from the <Support> element of its Pulsar Hub entry."""
 
 import logging
 import re

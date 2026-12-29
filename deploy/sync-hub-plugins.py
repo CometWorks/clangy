@@ -55,7 +55,7 @@ def head(clone: Path) -> str:
 
 
 def registered(hub: Path) -> list[tuple[str, str, ET.Element]]:
-    """Owner/Repo, commit and XML of every GitHub plugin in the hub. MagnetarHub style has the repo in <RepoId>."""
+    """Owner/Repo, commit and XML of every GitHub plugin in the hub. Magnetar Hub style has the repo in <RepoId>."""
     plugins = []
     for xml in sorted((hub / "Plugins").glob("*.xml")):
         root = ET.parse(xml).getroot()
