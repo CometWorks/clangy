@@ -335,6 +335,8 @@ class FakeVikunja:
 
     def __init__(self, project: int = 8) -> None:
         self.project = project
+        self.last_id = 0
+        self.last_index = 0
         self.tasks: dict[int, dict] = {}
         self.comments: dict[int, list[dict]] = {}
         self.uploads: list[tuple[int, str, bytes]] = []
@@ -384,9 +386,12 @@ class FakeVikunja:
         self.server.server_close()
 
     def add(self, title: str, description: str = "", done: bool = False, labels: tuple[str, ...] = ()) -> dict:
-        task_id = len(self.tasks) + 1
+        self.last_id += 1
+        task_id = self.last_id
+        self.last_index += 1
         task = {
             "id": task_id,
+            "index": self.last_index,
             "project_id": self.project,
             "title": title,
             "description": description,
@@ -412,13 +417,13 @@ class FakeVikunja:
                 return 200, self._page(url, list(self.tasks.values()))
             case "PUT", ["projects", project, "tasks"] if int(project) == self.project:
                 data = json.loads(body)
-                return 200, self.add(data["title"], data["description"])
+                return 201, self.add(data["title"], data["description"])
             case "PUT", ["projects", _, "tasks"]:
                 return 403, {"code": 3001, "message": "Forbidden"}
             case "GET", ["tasks", task_id] if int(task_id) in self.tasks:
                 return 200, self.tasks[int(task_id)]
             case "POST", ["tasks", task_id] if int(task_id) in self.tasks:
-                self.tasks[int(task_id)].update(json.loads(body))
+                self.tasks[int(task_id)] = json.loads(body)
                 return 200, self.tasks[int(task_id)]
             case "GET", ["tasks", task_id, "comments"]:
                 return 200, self.comments[int(task_id)]  # No pages, like Vikunja 2.7
