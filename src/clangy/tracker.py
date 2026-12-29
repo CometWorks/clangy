@@ -37,7 +37,7 @@ from clangy.store import (
 log = logging.getLogger(__name__)
 
 TITLE_RE = re.compile(r"^((DIS|N)-\d{4}): (.*)$", re.S)
-"""Only for reading tasks created before the project index migration."""
+"""A prefix from before tickets and notes shared a project index."""
 TICKET_REF_RE = re.compile(r"\b(?:(?:vikunja|legacy):)?DIS-\d{4}\b")
 HEADER_RE = re.compile(r"<li>(\w+): (.*?)</li>")
 LINK_RE = re.compile(r'<a href="([^"]*)"[^>]*>.*?</a>', re.S)
@@ -107,7 +107,7 @@ def bash_variable(name: str) -> str:
     return r.stdout.rsplit("\n", 1)[-1].strip()
 
 
-def project_id(task: dict) -> str:
+def document_id(task: dict) -> str:
     index = task.get("index")
     if type(index) is not int or not 1 <= index <= 9999:
         raise TrackerError(f"Task {task['id']} has invalid project index {index!r}")
@@ -141,12 +141,13 @@ class Project:
                 kind = "note"
             if kind not in ("ticket", "note"):
                 continue
-            key = project_id(task)
+            key = document_id(task)
             if key in self.docs:
                 raise TrackerError(f"Duplicate project index {key}")
-            if old and old[1] != key:
-                meta["renamed_from"] = old[1]
-            alias = meta.get("renamed_from", "")
+            source = old[1] if old else meta.get("source_id")
+            if source and source != key:
+                meta.setdefault("renamed_from", source)
+            alias = source or meta.get("renamed_from", "")
             if re.fullmatch(r"(?:DIS|N)-\d{4}", alias) and alias != key:
                 if alias in self.aliases:
                     raise TrackerError(f"Duplicate historical id {alias}")
@@ -303,6 +304,8 @@ class Tracker:
         return Project(self.tasks(), self.config.note_label)
 
     def create(self, kind: str, title: str, body: str, meta: dict[str, str], files: list[KeptFile] = ()) -> str:
+        if prefix := TITLE_RE.match(_one_line(title)):
+            title = prefix[3]
         title, body = _check_text(title, body)
         uploads = self.uploads(files)
         with self._lock:
@@ -323,7 +326,7 @@ class Tracker:
                 "PUT", f"/projects/{self.config.project}/tasks", {"title": title, "description": description}
             )
             try:
-                doc_id = project_id(task)
+                doc_id = document_id(task)
                 if kind == "ticket" and task["index"] < self.config.first_number:
                     raise TrackerError(f"{doc_id} is below first_number {self.config.first_number}")
                 if doc_id in project.docs or doc_id in project.aliases:

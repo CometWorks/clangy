@@ -240,3 +240,13 @@ def test_an_upload_vikunja_refuses_is_an_error(tracker, vikunja, tmp_path):
     rejected.write_text("x")
     with pytest.raises(StoreError, match="Vikunja didn't take reject.log"):
         tracker.add_report("DIS-0001", "Again", {}, [(rejected, "Log")])
+
+
+@pytest.mark.parametrize("kind,title", [("ticket", "DIS-0099: Crash"), ("note", "N-0024: Finding")])
+def test_create_drops_a_supplied_old_prefix_before_duplicate_check(tracker, vikunja, kind, title):
+    subject = title.split(": ")[1]
+    tracker.create(kind, title, "Details", {"thread": THREAD})
+    assert vikunja.tasks[1]["title"] == subject
+    with pytest.raises(TrackerError, match="already open"):
+        tracker.create(kind, subject, "Details", {"thread": THREAD})
+    assert len(vikunja.tasks) == 1

@@ -22,10 +22,13 @@ hidden_skills = ["se-dev-plugin-review"]
 # Caps the context on every backend; unset means the smallest backend context_window
 # context_window = 131072
 
-# Tickets in a Vikunja project instead of <workspace_dir>/tickets; the key comes from TASKS_PASS
+# Tickets and notes share a Vikunja project. The API key comes from TASKS_PASS.
 # [tasks]
 # url = "https://tasks.example.com"
 # project = 8
+# first_number = 1  # Minimum accepted ticket index. Notes share the counter.
+# note_label = "note"
+# notes_bucket = "Notes"
 
 [sandbox]
 firejail = true

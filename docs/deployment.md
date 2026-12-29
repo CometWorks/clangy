@@ -102,7 +102,7 @@ cd ~/clangy && .venv/bin/python scripts/migrate-tickets-to-vikunja.py --config ~
 systemctl --user start clangy
 ```
 
-A note that holds a ticket's files becomes a comment on the ticket, the files its attachments. Other notes become note tasks, linked to the tickets they name and the tickets that name them. Large logs are attached gzipped; a rerun also swaps attachments an earlier run put up raw for gzipped copies. Rerunning it skips the tickets and notes Vikunja has.
+A note that holds a ticket's files becomes a comment on the ticket, the files its attachments. Other notes become note tasks, linked to the tickets they name and the tickets that name them. Large logs are attached gzipped; a rerun also swaps attachments an earlier run put up raw for gzipped copies. The importer records each archive number in `source_id` so it can skip existing tasks and link notes even when the project index differs.
 
 Notes go into the Kanban board's Notes bucket (id 36), apart from the tickets' To-Do, Doing and Done. The bucket has to exist; Clangy only moves tasks into it, and logs a warning if it's missing.
 
@@ -110,9 +110,11 @@ Notes go into the Kanban board's Notes bucket (id 36), apart from the tickets' T
 
 Run `.venv/bin/python scripts/migrate-project-ids.py --config ~/clangy.toml` for a read-only preview. It counts prefix removals, old ids, references in descriptions and overlaps between current and old numbers. The new tracker can read both formats.
 
-Before writing, wait for running answers and queued outbox posts to finish, stop Clangy and keep the backup outside the deployed copy and sandbox. With the new code installed, run the same command with `--apply ~/clangy-project-ids.json`. It saves the original and new titles and descriptions before the first update, then reads each task back. Rerun with the same backup to resume. To undo the changes, run with `--restore ~/clangy-project-ids.json`. Both operations stop on a conflicting edit.
+Before writing, wait for running answers and queued outbox posts to finish, stop Clangy and keep the backup outside the deployed copy and sandbox. With the new code installed, run the same command with `--apply ~/clangy-project-ids.json`. The backup records the original and new titles and descriptions before the first update. The script reads each task back after writing.
 
-Check that the preview now reports zero changes. Start Clangy and verify its ticket and note mirrors against the project indexes. Historical comments, archive paths and the source files of the original import stay unchanged.
+Rerun with the same backup to resume. To undo the changes, run with `--restore ~/clangy-project-ids.json`. Both operations stop on conflicting edits. Even for tasks already at the target version, the script checks the task ID, project, index, completion state, priority, bucket, due date, labels, assignees, attachments and relations against the backup.
+
+Check that the preview now reports zero changes. Start Clangy and verify its ticket and note mirrors against the project indexes. Only unqualified references in the description body are renumbered. Explicit `vikunja:` and `legacy:` references, URLs, archive paths, historical comments and the original files stay unchanged.
 
 ## Run
 

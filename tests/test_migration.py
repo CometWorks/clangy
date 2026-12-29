@@ -3,9 +3,11 @@ import runpy
 import sys
 from pathlib import Path
 
+import pytest
+
 from clangy.config import TasksConfig
 from clangy.store import Store
-from clangy.tracker import Tracker
+from clangy.tracker import Tracker, TrackerError, header_html, parse_header
 from tests.fakes import FakeVikunja
 
 SCRIPT = Path(__file__).parent.parent / "scripts" / "migrate-tickets-to-vikunja.py"
@@ -31,6 +33,7 @@ def test_migration_copies_tickets_notes_reports_and_work_logs(tmp_path, monkeypa
             f'data_dir = "{tmp_path}"\nworkspace_dir = "{workspace}"\nbackends = []\n'
             f'[tasks]\nurl = "{vikunja.url}"\nproject = 8\napi_key = "key"\n'
         )
+        monkeypatch.setattr("clangy.store.utc_now", lambda: "2026-12-29T01:00:00Z")
         for _ in range(2):  # The second run skips what is there
             monkeypatch.setattr(sys, "argv", ["migrate", "--config", str(config)])
             runpy.run_path(str(SCRIPT), run_name="__main__")
@@ -39,7 +42,8 @@ def test_migration_copies_tickets_notes_reports_and_work_logs(tmp_path, monkeypa
         first, second, note = vikunja.tasks[1], vikunja.tasks[2], vikunja.tasks[3]
         assert first["done"] and second["done"] and [l["title"] for l in second["labels"]] == ["cancelled"]
         assert "<li>notes: N-0001</li>" in first["description"] and "<h2>Summary</h2>" in first["description"]
-        assert "tickets/completed/DIS-0001.md" in first["description"]
+        assert "tickets/completed/DIS-0001.md) on 2026-12-29" in first["description"]
+        assert "on 2026-12-29" in note["description"]
         [(task_id, name, content)] = vikunja.uploads
         assert (task_id, name) == (1, "1015-info.log.gz") and gzip.decompress(content) == log.read_bytes()
         files, report, work_log = [c["comment"] for c in vikunja.comments[1]]
@@ -89,9 +93,6 @@ def _multipart(name: str, content: bytes) -> bytes:
 
 
 def test_project_migration_is_resumable_and_reversible(tmp_path, monkeypatch):
-    import pytest
-    from clangy.tracker import TrackerError, header_html, parse_header
-
     migrate = runpy.run_path(str(SCRIPT.with_name("migrate-project-ids.py")))["migrate"]
     fake = FakeVikunja()
     try:
@@ -100,7 +101,11 @@ def test_project_migration_is_resumable_and_reversible(tmp_path, monkeypatch):
         )
         header = header_html({"created": "2026-10-17", "thread": "https://discord.com/channels/1/1"})
         fake.add("N-0025: Diagnosis", header + "<p>notes/N-0025.md and DIS-0001</p>", labels=("note",))
-        fake.add("DIS-0001: Crash", header + "<p>See N-0025 and DIS-0002</p>", labels=("se1",))
+        fake.add(
+            "DIS-0001: Crash",
+            header + "<p>See N-0025 and DIS-0002, vikunja:DIS-0001, legacy:DIS-0002</p>",
+            labels=("se1",),
+        )
         fake.add("DIS-0002: Hang", header + "<p>DIS-0001</p>", done=True)
         fake.add("Unrelated")
         tracker.comment(2, "<p>Original DIS-0001</p>")
@@ -126,17 +131,49 @@ def test_project_migration_is_resumable_and_reversible(tmp_path, monkeypatch):
         migrate(tracker, backup)
         assert [t["title"] for t in tracker.tasks()] == ["Diagnosis", "Crash", "Hang", "Unrelated"]
         assert parse_header(fake.tasks[2]["description"])["renamed_from"] == "DIS-0001"
-        assert fake.tasks[2]["description"].endswith("<p>See DIS-0001 and DIS-0003</p>")
+        assert fake.tasks[2]["description"].endswith(
+            "<p>See DIS-0001 and DIS-0003, vikunja:DIS-0001, legacy:DIS-0002</p>"
+        )
         assert fake.tasks[1]["description"].endswith("<p>notes/N-0025.md and DIS-0002</p>")
         assert tracker.refresh() == 3
         assert "related: DIS-0001" in (tracker.tickets_mirror / "DIS-0002.md").read_text()
         assert (tracker.notes_mirror / "DIS-0001.md").exists()
         assert fake.comments[2][0]["comment"] == "<p>Original DIS-0001</p>"
+        links = fake.tasks[2].pop("related_tasks")
+        with pytest.raises(TrackerError, match="related_tasks"):
+            migrate(tracker, backup)
+        fake.tasks[2]["related_tasks"] = links
         fake.tasks[1]["title"] = "Manual edit"
         with pytest.raises(TrackerError, match="changed since backup"):
             migrate(tracker, backup, restore=True)
         fake.tasks[1]["title"] = "Diagnosis"
         migrate(tracker, backup, restore=True)
         assert tracker.tasks() == original
+    finally:
+        fake.close()
+
+
+def test_archive_import_links_by_original_number_even_when_a_note_has_that_index(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    store = Store(workspace, tmp_path / "records")
+    store.create("ticket", "Crash", "Body", {})
+    store.create("note", "Diagnosis", "Explains DIS-0001.", {})
+    fake = FakeVikunja()
+    try:
+        fake.add("N-0025: Earlier note", labels=("note",))
+        config = tmp_path / "config.toml"
+        config.write_text(
+            f'data_dir = "{tmp_path}"\nworkspace_dir = "{workspace}"\nbackends = []\n'
+            f'[tasks]\nurl = "{fake.url}"\nproject = 8\napi_key = "key"\n'
+        )
+        monkeypatch.setattr(sys, "argv", ["migrate", "--config", str(config)])
+        for _ in range(2):
+            runpy.run_path(str(SCRIPT), run_name="__main__")
+        assert [t["title"] for t in fake.tasks.values()] == ["N-0025: Earlier note", "Crash", "Diagnosis"]
+        assert [t["id"] for t in fake.tasks[3]["related_tasks"]["related"]] == [2]
+        assert "renamed_from: DIS-0001" in (tmp_path / "tickets" / "DIS-0002.md").read_text()
+        store.create("ticket", "Second crash", "Body", {})
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+        assert fake.tasks[4]["title"] == "Second crash"
     finally:
         fake.close()

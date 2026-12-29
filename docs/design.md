@@ -221,11 +221,11 @@ Without `[tasks]` (see Tickets and notes in Vikunja below), the agent reads `tic
 
 ### Tickets and notes in Vikunja
 
-With `[tasks]` configured, tickets and notes live in a Vikunja project (on the nas: Support) instead of `tickets/` and `notes/`, so developers work on them there. Plans and records stay in the workspace. The host calls the API in a thread, with an API key that reaches only that project.
+With `[tasks]` configured, tickets and notes live in a Vikunja project instead of `tickets/` and `notes/`, so developers work on them there. Plans and records stay in the workspace. The host calls the API in a thread, with an API key that reaches only that project.
 
-- Both tickets and notes use the project index returned by Vikunja. For example, task key `DIS-268` gives Clangy the id `DIS-0268`. The title contains only the subject. Clangy writes the title and description in one request. A retry with the same kind, title and Discord thread reports the existing open task.
+- Both tickets and notes use the project index returned by Vikunja. For example, task key `DIS-268` gives Clangy the id `DIS-0268`. Clangy strips an old ticket or note prefix from the supplied title before checking for duplicates. Clangy writes the title and description in one request. A retry with the same kind, title and Discord thread reports the existing open task.
 - The description starts with a list of fields including `kind` (ticket or note), `created`, `thread` and `game`, followed by the body as HTML from Markdown. The game is also a label. The kind lets Clangy find the document even if the label request fails. It ignores unrelated tasks.
-- Both mirror folders use `DIS-####.md`. The `renamed_from` field preserves old numbers that differ from the index. Search both `id` and `renamed_from` and compare the thread and subject. An old number may now belong to a different ticket or a note. Reports, work logs, note links and outbox posts refuse ambiguous numbers. Use `vikunja:DIS-####` for a current id or `legacy:DIS-####` for an old ticket number. Notes cannot receive reports or outbox posts.
+- Both mirror folders use `DIS-####.md`. The `renamed_from` field preserves old numbers that differ from the index. Old note numbers are searchable history. Use the current DIS number to link a note. Search both `id` and `renamed_from` and compare the thread and subject. An old number may now belong to a different ticket or a note. Reports, work logs, note links and outbox posts refuse ambiguous numbers. Use `vikunja:DIS-####` for a current id or `legacy:DIS-####` for an old ticket number. Notes cannot receive reports or outbox posts.
 - Files are uploaded as the task's attachments and listed in the description or report. Text files (logs, Markdown) from `gzip_min_bytes` on that gzip to at most 70% of their size are attached gzipped as `<name>.gz`; binary files such as images stay as they are. A file over `max_file_bytes` (the server's limit) even then is refused like one over `attachment_max_bytes`, before anything is written.
 - Clangy gives notes the `note_label`, moves them into the Kanban board's `notes_bucket` and links them to the documents they name. It resolves related tasks by their stable task ids.
 - `ticket_add_report` adds a `Report` comment, with the thread and time, to an open task. On a done task it's refused; a done task with the `canceled_label` is canceled, otherwise completed.
@@ -245,7 +245,7 @@ A queued message is a Markdown file, `<name>.md`, with the thread in its frontma
 
 ```
 ---
-to: DIS-0017
+to: vikunja:DIS-0017
 ---
 
 The fix is in Bugfixes 1.7.0, which Pulsar downloads on its next start.
