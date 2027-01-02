@@ -166,6 +166,11 @@ class Config(Strict):
     progress_interval: float = 60.0
     health_interval: float = 30.0
     max_retries: int = 5
+    answer_missed_minutes: float = Field(30.0, ge=0)
+    """After a start or a lost Discord session, mentions missed meanwhile are answered if they aren't older than this,
+    and so are the runs a restart cut short. 0 turns both off."""
+    answer_missed_max: int = Field(5, ge=0)
+    """At most this many missed messages are answered per connect, the newest ones."""
     switch_margin: float = 60.0
     """A conversation moves to another backend only if that's faster by this much, after reading the whole prompt."""
     retention_days: float = Field(30.0, gt=0)

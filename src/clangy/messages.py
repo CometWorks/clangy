@@ -26,6 +26,8 @@ class IncomingMessage:
     created: datetime
     mentions_bot: bool = False
     from_self: bool = False
+    from_bot: bool = False
+    """Written by a bot or a webhook, Clangy included."""
     starts_thread: bool = False
     """First message of a forum post."""
     thread_name: str = ""

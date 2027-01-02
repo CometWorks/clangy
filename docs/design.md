@@ -45,8 +45,24 @@ Clangy v2 is a Python host process that connects to Discord and runs one short-l
 - With `initial_delay`, the first answer to a new forum thread waits until the thread has been quiet that long; every message, edit or deletion restarts the wait, and nothing is posted meanwhile. A mention cancels the wait and is answered right away. A wait cut short by a restart is dropped.
 - A mention in a thread Clangy doesn't know yet (started before it ran, or by someone else in a text channel) starts a conversation in that thread, with the whole thread as context, read from Discord. A thread is one conversation, and its first post is often the request itself. Clangy's own answers in it come along as `Clangy (you): text`, without the footer; its progress and error messages and v1's answers (which have no footer) don't.
 - Without context Clangy doesn't answer: if the history can't be read, it logs an error and stays silent.
-- Nothing is answered after the fact: messages posted while Clangy was down are context for later mentions, never triggers. After every gateway (re)connect, the first message in a known thread first reads all of the thread from Discord and queues ahead of that message what the conversation doesn't have yet: what was posted while Clangy was down, and, as earlier messages for reference, older messages it never read, such as the start of a thread that an older version joined on a mention without reading it.
+- Messages missed while Clangy was offline are handled after the next connect, see Missed messages below.
+- A mention without any text, e.g. a "Clangy?" after a slow answer, starts no thread of its own while an earlier request of the same author in that channel still waits for its answer. What the author wrote in the channel between the two goes into the request's thread and gets a run there.
+- After every gateway (re)connect, the first message in a known thread first reads all of the thread from Discord and queues ahead of that message what the conversation doesn't have yet: what was posted while Clangy was down, and, as earlier messages for reference, older messages it never read, such as the start of a thread that an older version joined on a mention without reading it.
 - `record` channels also append every message to `<data_dir>/records/<thread>.md` (`store/records/` in the sandbox), without inference, so other conversations can find requests later. A record expires `retention_days` after its last message (see Retention).
+
+### Missed messages
+
+A restart or a lost Discord session loses events. A resumed session doesn't, Discord sends them again. After each new session `catch_up` goes through the last `answer_missed_minutes` (30), and new messages wait until it is done, so they can't overtake the missed ones:
+
+1. It repeats the runs a restart cut short, in the same progress message. Each repeat counts as a retry, so a run that takes Clangy down with it ends after `max_retries`. If the request is older than `answer_missed_minutes`, the progress message reports the failure instead.
+2. It reads the mention channels' recent messages (the newest `history_messages`) and those in the active threads of all its channels, and handles each message it doesn't have yet as if it had just arrived, oldest first. So a missed mention gets its own thread, a missed forum post its first answer, and the other messages in known threads are queued.
+
+What keeps a start from flooding a channel or answering twice:
+
+- At most `answer_missed_max` (5) messages are answered per connect, the newest ones. The mentions over the limit are only context.
+- A message counts as handled once it is in a conversation's `known` messages. A channel message that came along as another mention's context (`reference`) doesn't. If a thread has a message of Clangy's but no conversation, e.g. after its folder was deleted, everything up to that message counts as answered.
+- Mentions and posts by bots and webhooks get no answer here.
+- Only Discord's own mention data triggers an answer, never the text of a message.
 
 ### Context and the message cache
 
@@ -72,7 +88,7 @@ pi runs as `firejail ... -- env -i <vars> pi ...`:
 
 With `sandbox.proxy` set, commands in the sandbox can also reach an HTTP proxy with a domain allowlist (squid on the host). firejail can't filter by domain, so the sandbox keeps `--net=none`: the host relays a second unix socket in the work folder (`.clangy/proxy.sock`) to the proxy, the extension bridges a loopback port to it, and `HTTP_PROXY`, `HTTPS_PROXY` and their lowercase forms point at that port, with `NO_PROXY` for loopback. curl, wget, git, Python's urllib and requests, and uv honor these. Downloading files users link to stays forbidden by the prompt; the proxy is for looking things up, e.g. plugin sources on GitHub.
 
-`clangy check` and `clangy run` test the proxy from inside the sandbox: an unreachable proxy is only reported, a proxy that lets `example.com` through stops the start.
+`clangy check` and `clangy run` test the proxy from inside the sandbox: a proxy that lets `example.com` through stops the start. Whether the proxy reaches an allowed site is tested and reported only by `clangy check`, since a site that doesn't answer would keep Clangy offline for the whole timeout (30 s).
 
 All sandboxes share one Python environment, mounted read-only with its `bin/` first on the `PATH`, so `python3` has numpy, matplotlib and pydantic. Python finds the venv from the `pyvenv.cfg` next to the interpreter, so nothing else needs activating, and the sandbox needs neither uv nor the project files for it. The host builds it on first use with `uv sync --frozen --compile-bytecode` from `workspace/pyproject.toml` and its `uv.lock`, in `<data_dir>/python/<hash>/.venv`:
 
@@ -129,7 +145,7 @@ With the nas priorities, conversations run on OpenRouter's free models, move to 
 
 The proxy flags a backend failure on a connection error, HTTP 401, 402, 403, 404, 408, 429 or 5xx, an error event inside a stream that started with HTTP 200 (OpenRouter does this when the provider fails, Anthropic when it's overloaded), no data within `first_byte_timeout`, or a stream that stops for `stall_timeout`. After a failure it refuses the run's further requests, and on a broken stream it sends pi an error event, so pi ends the turn with an error instead of taking a cut-off answer as complete. The run's output is dropped (session restored, messages kept).
 
-The failed backend is marked unavailable and the run starts again right away on another one. Users see no warning, only the new ETA in the progress message. Each failure moves the run on at most once per other backend; when no backend is available, or that many failed, the progress message says the backend was lost and the conversation waits. A llama.cpp server comes back when its health check (`GET /v1/models`, every `health_interval`, and right away when a run finds no backend) answers. Other kinds come back after `cooldown`, or the `Retry-After` they sent: OpenRouter's model list answers even while every free model is rate limited, so it proves nothing. The cooldown doubles with each further failure in a row, up to `max_cooldown`, and a successful run resets it, so a free model that stays overloaded or rate limited for hours doesn't cost every question a failed run. Every `health_interval` the waiting conversations run again once any backend is available.
+The failed backend is marked unavailable and the run starts again right away on another one. Users see no warning, only the new ETA in the progress message. The request stays queued and the thread and progress message stay the same, whatever moved the run. Each failure moves the run on at most once per other backend; when no backend is available, or that many failed, the progress message says the backend was lost and the conversation waits. A llama.cpp server comes back when its health check (`GET /v1/models`, every `health_interval`, and right away when a run finds no backend) answers. Other kinds come back after `cooldown`, or the `Retry-After` they sent: OpenRouter's model list answers even while every free model is rate limited, so it proves nothing. The cooldown doubles with each further failure in a row, up to `max_cooldown`, and a successful run resets it, so a free model that stays overloaded or rate limited for hours doesn't cost every question a failed run. Every `health_interval` the waiting conversations run again once any backend is available.
 
 A model's refusal (Claude's `stop_reason` `refusal`) isn't a backend failure. The run is dropped the same way and repeated right away on the most preferred available backend marked `refusal_fallback`, which on the nas is polaris. The conversation goes back to its preferred backend on the next run. These moves count toward the same limit as failovers. Without a fallback the run fails like any other.
 
@@ -139,7 +155,7 @@ Only runs after such a wait are retries. They count up to `max_retries` from the
 
 A llama.cpp slot owned by a conversation that moved away is simply taken over by the next one.
 
-A restart during a run turns that run's progress message into a failure note. The run isn't repeated.
+A restart during a run repeats the run after the next connect, see Missed messages. If the request is too old by then, its progress message turns into a failure note.
 
 ## Game version and knowledge
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from collections.abc import Awaitable, Callable
@@ -66,7 +67,13 @@ class Chat(Protocol):
 
     async def edit(self, channel_id: int, message_id: int, content: str, files: list[Path] | None = None) -> None: ...
 
-    async def create_thread(self, channel_id: int, message_id: int, name: str) -> int: ...
+    async def create_thread(self, channel_id: int, message_id: int, name: str) -> int:
+        """Starts a thread from a message, or returns the one it already has."""
+        ...
+
+    async def active_threads(self, channel_id: int, since: datetime) -> list[int]:
+        """The channel's threads with a message since then."""
+        ...
 
     async def history(
         self, channel_id: int, before_id: int | None, limit: int | None, after: datetime | None
@@ -116,6 +123,8 @@ class KnownMessage(BaseModel):
     created: datetime
     own: bool = False
     """A part of Clangy's answer, without the footer."""
+    reference: bool = False
+    """Came along as context of another message, so it isn't answered by being here."""
     reactions: dict[str, int] = Field(default_factory=dict)
 
 
@@ -266,6 +275,13 @@ class Clangy:
         """Channels whose cache reaches further back, from catching up or fetching."""
         self._caught_up: set[int] = set()
         """Conversations that have every message since the last (re)connect."""
+        self._accepting = asyncio.Event()
+        """Cleared from a new Discord session until it has caught up; new messages wait for it."""
+        self._accepting.set()
+        self._handling: set[int] = set()
+        """Messages being handled right now, not yet in a conversation."""
+        self._cut_short: set[int] = set()
+        """Conversations whose run a restart cut short, to run again after catching up."""
         self._message_threads: dict[int, int] = {}
         """Message id to conversation, for edits and deletions."""
         self._in_run: dict[int, set[int]] = {}
@@ -341,9 +357,10 @@ class Clangy:
         self.cache.prune(now - min(CACHE_AGE, timedelta(days=self.config.retention_days)))
 
     async def load(self) -> None:
-        """Expires old data, then loads persisted conversations. Runs cut short by a restart are reported as failed,
-        never resumed."""
+        """Expires old data, then loads persisted conversations. Runs cut short by a restart run again after catching
+        up; those of older messages are reported as failed."""
         self.expire()
+        since = self._missed_since(datetime.now(timezone.utc))
         for path in sorted((self.config.data_dir / "conversations").glob("*/state.json")):
             conv = Conversation.model_validate_json(path.read_text())
             self.conversations[conv.thread_id] = conv
@@ -353,7 +370,13 @@ class Clangy:
                 self.save(conv)
             if conv.status not in ("queued", "running"):
                 continue
-            self._restore_session(conv)
+            if conv.status == "running":  # A queued run hasn't touched the session, nor taken its snapshot yet
+                self._restore_session(conv)
+            asked = max((m.created for m in conv.pending if not m.reference), default=None)
+            # Counted as a retry, so a run that takes Clangy down with it isn't repeated forever
+            if since and asked and asked >= since and conv.retries < self.config.max_retries:
+                self._cut_short.add(conv.thread_id)
+                continue
             conv.status = "idle"
             self.save(conv)
             if conv.progress_message_id:
@@ -397,10 +420,35 @@ class Clangy:
     # Incoming messages
 
     async def on_message(self, msg: IncomingMessage) -> None:
-        if msg.from_self:
+        """Handles a message as it arrives, or after catching up if that is still going on."""
+        await self._accepting.wait()
+        await self._handle(msg)
+
+    def _received(self, msg: IncomingMessage) -> bool:
+        """Whether the message is handled already, by its event or by catching up. A channel message that is only the
+        context of another one isn't."""
+        if msg.id in self._handling:
+            return True
+        if msg.parent_id is not None:
+            conv = self.conversations.get(msg.channel_id)
+            return conv is not None and msg.id in conv.known
+        return any((known := c.known.get(msg.id)) and not known.reference for c in self.conversations.values())
+
+    async def _handle(self, msg: IncomingMessage) -> None:
+        if msg.from_self or self._received(msg):
             return
+        self._handling.add(msg.id)
+        try:
+            await self._take_message(msg)
+        finally:
+            self._handling.discard(msg.id)
+
+    async def _take_message(self, msg: IncomingMessage) -> None:
         if self._watched(msg):
             self.cache.add(msg)
+        if waiting := self._waiting_request(msg):
+            await self._add_to_request(waiting, msg)
+            return
         conv = self.conversations.get(msg.channel_id)
         new = conv is None
         if conv is None:
@@ -423,6 +471,41 @@ class Clangy:
             self.trigger(conv)
         elif new and channel.initial_response or conv.thread_id in self._first_answer:
             self._schedule_first_answer(conv, channel.initial_delay)
+        self.save(conv)
+
+    def _waiting_request(self, msg: IncomingMessage) -> Conversation | None:
+        """The conversation that a mention without any text asks about: its author's own request in the same channel
+        that still waits for its answer, e.g. "Clangy?" after a slow one. The answer belongs to the request."""
+        said = msg.text.replace(f"@{self.chat.bot_name}", "")
+        if msg.parent_id is not None or not msg.mentions_bot or msg.attachments or msg.replied_to:
+            return None
+        if re.search(r"\w", said):
+            return None
+        for conv in reversed(self.conversations.values()):
+            # A thread started from a channel message has that message's id
+            request = conv.known.get(conv.thread_id)
+            waits = conv.status in ("queued", "running", "backend_error")
+            if waits and conv.channel_id == msg.channel_id and request and request.author == msg.author:
+                return conv
+        return None
+
+    async def _add_to_request(self, conv: Conversation, msg: IncomingMessage) -> None:
+        """Takes a mention without any text into the conversation of its author's waiting request. What the author
+        wrote in the channel between the two, e.g. a log file, is part of the request and gets a run."""
+        conv.known[msg.id] = KnownMessage(author=msg.author, text=msg.text, created=msg.created)
+        self._message_threads[msg.id] = conv.thread_id
+        channel = self.config.channel(conv.channel_id)
+        since = conv.known[conv.thread_id].created
+        between = [
+            m
+            for m in self.cache.before(msg.channel_id, msg.id, since, None)
+            if m.author == msg.author and m.id > conv.thread_id and said_something(m) and not self._received(m)
+        ]
+        if channel is not None and between:
+            for message in between:
+                await self._add_message(conv, channel, message)
+            conv.retries = conv.failovers = 0
+            self.trigger(conv)
         self.save(conv)
 
     @staticmethod
@@ -531,15 +614,97 @@ class Clangy:
                 in_answer = True
         return kept[::-1]
 
-    async def _fetch_history(self, channel_id: int, before_id: int | None, limit: int, start: datetime) -> None:
-        for message in await self.chat.history(channel_id, before_id, limit, start):
+    async def _fetch_history(
+        self, channel_id: int, before_id: int | None, limit: int, start: datetime
+    ) -> list[IncomingMessage]:
+        messages = await self.chat.history(channel_id, before_id, limit, start)
+        for message in messages:
             if not message.from_self:
                 self.cache.add(message)
         self._covered_since[channel_id] = start
+        return messages
+
+    def hold_messages(self) -> None:
+        """New messages wait until catch_up is done, so they can't overtake the missed ones."""
+        self._accepting.clear()
 
     async def catch_up(self) -> None:
-        """Fills the mention channels' context windows after a (re)connect; Discord may have dropped events."""
+        """After a (re)connect, when Discord may have dropped events: fills the mention channels' context windows,
+        repeats the runs a restart cut short and answers what was missed."""
         now = datetime.now(timezone.utc)
+        since = self._missed_since(now)
+        try:
+            recent = await self._catch_up_channels(now)
+            self._resume_cut_short()
+            if since:
+                await self._answer_missed([m for m in recent if m.created >= since], since)
+        finally:
+            self._accepting.set()
+
+    def _missed_since(self, now: datetime) -> datetime | None:
+        """Since when missed messages are answered, None if they aren't."""
+        minutes = self.config.answer_missed_minutes
+        return now - timedelta(minutes=minutes) if minutes else None
+
+    def _resume_cut_short(self) -> None:
+        for thread_id in self._cut_short:
+            conv = self.conversations[thread_id]
+            conv.retries += 1
+            log.info("Conversation %s runs again, a restart cut it short", thread_id)
+            self.trigger(conv)
+            self.save(conv)
+        self._cut_short.clear()
+
+    async def _answer_missed(self, messages: list[IncomingMessage], since: datetime) -> None:
+        """Handles the messages posted since then that never arrived as if they came in now, oldest first. `messages`
+        are the mention channels' own ones, those in threads are read here."""
+        missed = [m for m in messages if m.mentions_bot]
+        answered = set()
+        for channel in self.config.channels:
+            try:
+                threads = await self.chat.active_threads(channel.id, since)
+            except Exception as e:  # One unreadable channel must not cost the others their answers
+                log.warning("Couldn't look for missed messages in channel %s: %r", channel.id, e)
+                continue
+            for thread_id in threads:
+                try:
+                    thread = await self.chat.history(thread_id, None, None, since)
+                except HistoryUnavailable as e:
+                    log.warning("Couldn't look for missed messages in thread %s: %s", thread_id, e)
+                    continue
+                own = max((m.id for m in thread if m.from_self), default=0)
+                if own and thread_id not in self.conversations:
+                    # Clangy was here, but its conversation is gone, e.g. deleted by hand
+                    answered.add(thread_id)
+                    thread = [m for m in thread if m.id > own]
+                missed += thread
+        missed = sorted((m for m in missed if not (m.from_self or self._received(m))), key=lambda m: m.id)
+        missed = [m for m in missed if m.id not in answered]
+        wanted = [m.id for m in missed if self._wants_answer(m)]
+        chosen = set(wanted[max(0, len(wanted) - self.config.answer_missed_max) :])
+        if wanted:
+            log.info("Missed %d messages to answer, answering %d: %s", len(wanted), len(chosen), sorted(chosen))
+        for message in missed:
+            if message.id not in chosen:
+                if message.starts_thread and self._wants_answer(replace(message, from_bot=False)):
+                    continue  # Starting its conversation would answer it
+                message = replace(message, mentions_bot=False)
+            try:
+                await self._handle(message)
+            except Exception:
+                log.exception("Failed to handle missed message %s", message.id)
+
+    def _wants_answer(self, msg: IncomingMessage) -> bool:
+        """Whether a missed message gets an answer: a mention, or a new forum post where those get one."""
+        if msg.from_bot:
+            return False
+        channel = self.config.channel(msg.parent_id or msg.channel_id)
+        new_post = msg.starts_thread and channel is not None and channel.mode != "mention" and channel.initial_response
+        return msg.mentions_bot or new_post
+
+    async def _catch_up_channels(self, now: datetime) -> list[IncomingMessage]:
+        """Fills the mention channels' context windows and returns what was read."""
+        recent = []
         self._live_since = now
         self._covered_since.clear()
         self._caught_up.clear()
@@ -548,9 +713,11 @@ class Clangy:
             if channel.mode != "mention":
                 continue
             try:
-                await self._fetch_history(channel.id, None, channel.history_messages, self.context_start(channel, now))
+                start = self.context_start(channel, now)
+                recent += await self._fetch_history(channel.id, None, channel.history_messages, start)
             except HistoryUnavailable as e:
                 log.warning("Couldn't catch up on channel %s: %s", channel.id, e)
+        return recent
 
     async def _add_message(
         self, conv: Conversation, channel: ChannelConfig, msg: IncomingMessage, reference: bool = False
@@ -560,7 +727,12 @@ class Clangy:
             files = "".join(f"\n- attachment: {a.filename}" for a in msg.attachments)
             self._record(conv, msg.author, msg.created, msg.text + files, msg.thread_name)
         conv.known[msg.id] = KnownMessage(
-            author=msg.author, text=msg.text, created=msg.created, own=msg.from_self, reactions=msg.reactions
+            author=msg.author,
+            text=msg.text,
+            created=msg.created,
+            own=msg.from_self,
+            reference=reference,
+            reactions=msg.reactions,
         )
         self._message_threads[msg.id] = conv.thread_id
         pending = await self._pending(conv, msg)
@@ -584,6 +756,7 @@ class Clangy:
         del self._first_answer[conv.thread_id]
         if conv.pending:
             self.trigger(conv)
+            self.save(conv)
 
     def _queued(self, conv: Conversation, message_id: int) -> PendingMessage | None:
         """The message if it waits for the next run; None once a run took it or the model saw it."""
@@ -709,6 +882,8 @@ class Clangy:
     def trigger(self, conv: Conversation) -> None:
         """Requests a run; one run per conversation at a time, a trigger during a run queues another one."""
         self._wake[conv.thread_id] = True
+        if conv.status in ("idle", "failed"):
+            conv.status = "queued"  # Saved by the caller, so a restart before the run starts doesn't lose it
         worker = self._workers.get(conv.thread_id)
         if worker is None or worker.done():
             self._workers[conv.thread_id] = asyncio.create_task(self._work(conv))
@@ -856,7 +1031,7 @@ class Clangy:
         if result.answer is not None and not stats.backend_failed:
             conv.pending = [m for m in conv.pending if m.id not in consumed]
             conv.host_notes = [n for n in conv.host_notes if n not in delivered]
-            conv.status = "idle"
+            conv.status = "queued" if self._wake.get(conv.thread_id) else "idle"
             conv.retries = conv.failovers = 0
             conv.runs += 1
             backend.mark_ok()

@@ -235,6 +235,8 @@ class FakeChat:
         self.channel_history: dict[int, list] = {}
         self.history_calls: list[tuple] = []
         self.unreadable: set[int] = set()
+        self.active: dict[int, list[int]] = {}
+        """Channel id to its active threads."""
         self.parents: dict[int, int] = {}
         """Thread id to channel id, for thread_parent."""
         self.from_messages: set[int] = set()
@@ -266,6 +268,9 @@ class FakeChat:
     async def create_thread(self, channel_id: int, message_id: int, name: str) -> int:
         self.threads.append((channel_id, message_id, name))
         return message_id
+
+    async def active_threads(self, channel_id: int, since) -> list[int]:
+        return self.active.get(channel_id, [])
 
     async def history(self, channel_id: int, before_id: int | None, limit: int | None, after) -> list:
         self.history_calls.append((channel_id, before_id, limit, after))
