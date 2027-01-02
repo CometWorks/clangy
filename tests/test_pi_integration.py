@@ -204,7 +204,7 @@ async def test_claude_run_with_tool_and_cached_prefix(tmp_path, backend, chat):
     claude = BackendConfig(
         name="claude",
         url=backend.url,
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         kind="anthropic",
         api_key="k",
         thinking="medium",
@@ -233,7 +233,7 @@ async def test_claude_run_with_tool_and_cached_prefix(tmp_path, backend, chat):
     assert chat.in_channel(2006)[0].current.startswith("Claude answer.")
     assert chat.in_channel(2006)[1].current.startswith("Second answer.")
     first, second = backend.requests[:2]
-    assert first["model"] == "claude-sonnet-5-5" and first["system"][0]["text"] == SYSTEM_PROMPT.read_text()
+    assert first["model"] == "claude-sonnet-5-6" and first["system"][0]["text"] == SYSTEM_PROMPT.read_text()
     assert "temperature" not in first and first["fallbacks"] == "default"
     # Thinking blocks after the history edit by replace_answer are dropped instead of failing the request
     assert first["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
@@ -246,7 +246,7 @@ async def test_claude_run_with_tool_and_cached_prefix(tmp_path, backend, chat):
     assert [b["type"] for b in call["content"]] == ["thinking", "tool_use"], "signed thinking goes back unchanged"
     assert result["content"][0]["tool_use_id"] == call["content"][1]["id"] == "toolu_1"
     run = json.loads((bot.conversation_dir(2006) / "metrics.jsonl").read_text().splitlines()[0])
-    assert run["prompt_tokens"] == 200 and run["requests"][0]["model"] == "claude-sonnet-5-5"
+    assert run["prompt_tokens"] == 200 and run["requests"][0]["model"] == "claude-sonnet-5-6"
 
 
 async def test_session_moves_between_qwen_and_claude(tmp_path, backend, backend2, chat):
@@ -255,7 +255,7 @@ async def test_session_moves_between_qwen_and_claude(tmp_path, backend, backend2
         data_dir=tmp_path,
         backends=[
             BackendConfig(name="local", url=backend.url, model="m", kind="llamacpp"),
-            BackendConfig(name="claude", url=backend2.url, model="claude-sonnet-5-5", kind="anthropic", priority=2),
+            BackendConfig(name="claude", url=backend2.url, model="claude-sonnet-5-6", kind="anthropic", priority=2),
         ],
         channels=[ChannelConfig(id=SUPPORT, mode="support", initial_response=True)],
         sandbox=SandboxConfig(firejail=False, path=os.environ["PATH"]),
@@ -295,7 +295,7 @@ async def test_claude_overloaded_fails_over(tmp_path, backend, backend2, chat):
     config = Config(
         data_dir=tmp_path,
         backends=[
-            BackendConfig(name="claude", url=backend.url, model="claude-sonnet-5-5", kind="anthropic"),
+            BackendConfig(name="claude", url=backend.url, model="claude-sonnet-5-6", kind="anthropic"),
             BackendConfig(name="local", url=backend2.url, model="m", kind="llamacpp", priority=2),
         ],
         channels=[ChannelConfig(id=SUPPORT, mode="support", initial_response=True)],
@@ -317,7 +317,7 @@ async def test_claude_refusal_goes_to_the_local_model(tmp_path, backend, backend
     config = Config(
         data_dir=tmp_path,
         backends=[
-            BackendConfig(name="claude", url=backend.url, model="claude-sonnet-5-5", kind="anthropic", thinking="low"),
+            BackendConfig(name="claude", url=backend.url, model="claude-sonnet-5-6", kind="anthropic", thinking="low"),
             BackendConfig(
                 name="local", url=backend2.url, model="m", kind="llamacpp", priority=2, refusal_fallback=True
             ),

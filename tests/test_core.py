@@ -1585,7 +1585,7 @@ def refused(agent: "FakeAgent", spec: RunSpec) -> Awaitable[RunResult]:
 async def claude_and_local(config, chat, backend, backend2):
     """Claude (claude) first, the llama.cpp server (local) as its refusal fallback."""
     config.backends = [
-        BackendConfig(name="claude", url=backend2.url, model="claude-sonnet-5-5", kind="anthropic"),
+        BackendConfig(name="claude", url=backend2.url, model="claude-sonnet-5-6", kind="anthropic"),
         BackendConfig(name="local", url=backend.url, model="m", kind="llamacpp", priority=2, refusal_fallback=True),
     ]
     agent = FakeAgent()
