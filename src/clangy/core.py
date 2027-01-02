@@ -372,9 +372,10 @@ class Clangy:
                 continue
             if conv.status == "running":  # A queued run hasn't touched the session, nor taken its snapshot yet
                 self._restore_session(conv)
+                # Counted as a retry, so a run that takes Clangy down with it isn't repeated forever
+                conv.retries += 1
             asked = max((m.created for m in conv.pending if not m.reference), default=None)
-            # Counted as a retry, so a run that takes Clangy down with it isn't repeated forever
-            if since and asked and asked >= since and conv.retries < self.config.max_retries:
+            if since and asked and asked >= since and conv.retries <= self.config.max_retries:
                 self._cut_short.add(conv.thread_id)
                 continue
             conv.status = "idle"
@@ -474,16 +475,17 @@ class Clangy:
         self.save(conv)
 
     def _waiting_request(self, msg: IncomingMessage) -> Conversation | None:
-        """The conversation that a mention without any text asks about: its author's own request in the same channel
-        that still waits for its answer, e.g. "Clangy?" after a slow one. The answer belongs to the request."""
+        """The conversation that a mention without any text asks about: its author's own request in the same channel,
+        if that still waits for its answer, e.g. "Clangy?" after a slow one. The answer belongs to the request."""
         said = msg.text.replace(f"@{self.chat.bot_name}", "")
         if msg.parent_id is not None or not msg.mentions_bot or msg.attachments or msg.replied_to:
             return None
         if re.search(r"\w", said):
             return None
         for conv in reversed(self.conversations.values()):
-            # A thread started from a channel message has that message's id
-            request = conv.known.get(conv.thread_id)
+            # A thread started from a channel message has that message's id. An answered request isn't pending, even
+            # if someone else's question in the thread is.
+            request = next((m for m in conv.pending if m.id == conv.thread_id), None)
             waits = conv.status in ("queued", "running", "backend_error")
             if waits and conv.channel_id == msg.channel_id and request and request.author == msg.author:
                 return conv
@@ -495,7 +497,7 @@ class Clangy:
         conv.known[msg.id] = KnownMessage(author=msg.author, text=msg.text, created=msg.created)
         self._message_threads[msg.id] = conv.thread_id
         channel = self.config.channel(conv.channel_id)
-        since = conv.known[conv.thread_id].created
+        since = next(m.created for m in conv.pending if m.id == conv.thread_id)
         between = [
             m
             for m in self.cache.before(msg.channel_id, msg.id, since, None)
@@ -649,7 +651,7 @@ class Clangy:
     def _resume_cut_short(self) -> None:
         for thread_id in self._cut_short:
             conv = self.conversations[thread_id]
-            conv.retries += 1
+            conv.status = "queued"
             log.info("Conversation %s runs again, a restart cut it short", thread_id)
             self.trigger(conv)
             self.save(conv)
@@ -659,6 +661,7 @@ class Clangy:
         """Handles the messages posted since then that never arrived as if they came in now, oldest first. `messages`
         are the mention channels' own ones, those in threads are read here."""
         missed = [m for m in messages if m.mentions_bot]
+        seen = list(messages)
         answered = set()
         for channel in self.config.channels:
             try:
@@ -669,9 +672,10 @@ class Clangy:
             for thread_id in threads:
                 try:
                     thread = await self.chat.history(thread_id, None, None, since)
-                except HistoryUnavailable as e:
-                    log.warning("Couldn't look for missed messages in thread %s: %s", thread_id, e)
+                except Exception as e:
+                    log.warning("Couldn't look for missed messages in thread %s: %r", thread_id, e)
                     continue
+                seen += thread
                 own = max((m.id for m in thread if m.from_self), default=0)
                 if own and thread_id not in self.conversations:
                     # Clangy was here, but its conversation is gone, e.g. deleted by hand
@@ -680,12 +684,17 @@ class Clangy:
                 missed += thread
         missed = sorted((m for m in missed if not (m.from_self or self._received(m))), key=lambda m: m.id)
         missed = [m for m in missed if m.id not in answered]
-        wanted = [m.id for m in missed if self._wants_answer(m)]
+        answered = self._answered_by_others(seen)
+        wanted = [
+            m.id for m in missed if self._wants_answer(m) and m.id not in answered and not self.cache.passed_over(m.id)
+        ]
         chosen = set(wanted[max(0, len(wanted) - self.config.answer_missed_max) :])
         if wanted:
             log.info("Missed %d messages to answer, answering %d: %s", len(wanted), len(chosen), sorted(chosen))
         for message in missed:
             if message.id not in chosen:
+                if self._wants_answer(message):
+                    self.cache.pass_over(message)
                 if message.starts_thread and self._wants_answer(replace(message, from_bot=False)):
                     continue  # Starting its conversation would answer it
                 message = replace(message, mentions_bot=False)
@@ -693,6 +702,21 @@ class Clangy:
                 await self._handle(message)
             except Exception:
                 log.exception("Failed to handle missed message %s", message.id)
+
+    @staticmethod
+    def _answered_by_others(messages: list[IncomingMessage]) -> set[int]:
+        """The messages that someone other than their author has replied to, or written in the thread of. A message
+        that mentions Clangy asks it too, so it's no answer."""
+        authors = {m.id: m.author for m in messages}
+        answered = set()
+        for m in messages:
+            if m.from_self or m.from_bot or m.mentions_bot or not said_something(m):
+                continue
+            if m.replied_to and m.replied_to.author != m.author:
+                answered.add(m.replied_to.id)
+            if m.parent_id is not None and authors.get(m.channel_id, m.author) != m.author:
+                answered.add(m.channel_id)
+        return answered
 
     def _wants_answer(self, msg: IncomingMessage) -> bool:
         """Whether a missed message gets an answer: a mention, or a new forum post where those get one."""
@@ -715,8 +739,8 @@ class Clangy:
             try:
                 start = self.context_start(channel, now)
                 recent += await self._fetch_history(channel.id, None, channel.history_messages, start)
-            except HistoryUnavailable as e:
-                log.warning("Couldn't catch up on channel %s: %s", channel.id, e)
+            except Exception as e:  # The other channels and the runs cut short still get their answers
+                log.warning("Couldn't catch up on channel %s: %r", channel.id, e)
         return recent
 
     async def _add_message(
@@ -966,8 +990,10 @@ class Clangy:
         self._log_metrics(conv, result, stats, timing)
         del self._outboxes[conv.thread_id]
         del self._run_knowledge[conv.thread_id]
-        del self._in_run[conv.thread_id]
-        await self._finish(conv, backend, result, stats, consumed, delivered, outbox)
+        try:
+            await self._finish(conv, backend, result, stats, consumed, delivered, outbox)
+        finally:
+            self._in_run.pop(conv.thread_id, None)
 
     async def _choose_backend(self, conv: Conversation, new_tokens: int) -> tuple[Backend | None, str | None]:
         """The backend for the next run, and why it isn't the conversation's current one.
@@ -1029,22 +1055,27 @@ class Clangy:
     ) -> None:
         bot = self.chat.bot_name
         if result.answer is not None and not stats.backend_failed:
-            conv.pending = [m for m in conv.pending if m.id not in consumed]
-            conv.host_notes = [n for n in conv.host_notes if n not in delivered]
-            conv.status = "queued" if self._wake.get(conv.thread_id) else "idle"
-            conv.retries = conv.failovers = 0
-            conv.runs += 1
             backend.mark_ok()
-            if last := next((r for r in reversed(stats.per_request) if r.get("prompt_tokens")), None):
-                conv.context_tokens = last["prompt_tokens"] + last.get("completion_tokens", 0)
-            attachments = outbox.commit(self.files_dir(conv.thread_id) / "sent" / f"{conv.runs:04d}")
-            conv.sent_files = sorted(outbox.sent)
-            self.save(conv)
+            attachments = outbox.commit(self.files_dir(conv.thread_id) / "sent" / f"{conv.runs + 1:04d}")
             answer = self._guard(self._drop_echo(conv, result.answer))
             if answer == text.refused():
                 conv.author_pings.clear()  # Nobody is asked to look at a withheld answer
-            await self._post_answer(conv, answer, attachments)
+
+            def posted() -> None:
+                # Only now: a restart before this repeats the run, and its answer goes into the same message
+                conv.pending = [m for m in conv.pending if m.id not in consumed]
+                conv.host_notes = [n for n in conv.host_notes if n not in delivered]
+                conv.status = "queued" if self._wake.get(conv.thread_id) else "idle"
+                conv.retries = conv.failovers = 0
+                conv.runs += 1
+                if last := next((r for r in reversed(stats.per_request) if r.get("prompt_tokens")), None):
+                    conv.context_tokens = last["prompt_tokens"] + last.get("completion_tokens", 0)
+                conv.sent_files = sorted(outbox.sent)
+                self._in_run.pop(conv.thread_id, None)
+
+            await self._post_answer(conv, answer, attachments, posted)
             return
+        self._in_run.pop(conv.thread_id, None)
         shutil.rmtree(outbox.staging, ignore_errors=True)
         self._restore_session(conv)
         conv.author_pings.clear()
@@ -1434,13 +1465,21 @@ class Clangy:
         else:
             await self.chat.edit(conv.thread_id, conv.progress_message_id, content, files)
 
-    async def _post_answer(self, conv: Conversation, answer: str, files: list[Path]) -> None:
-        """Posts the answer, replacing the progress message; the files go with the last part."""
+    async def _post_answer(
+        self, conv: Conversation, answer: str, files: list[Path], posted: Callable[[], None]
+    ) -> None:
+        """Posts the answer, replacing the progress message; the files go with the last part. Calls `posted` once the
+        first part is out."""
         footer = text.footer(self.chat.bot_name)
         parts = text.answer_parts(answer, footer)
-        await self._show(conv, parts[0], files if len(parts) == 1 else None)
+        try:
+            await self._show(conv, parts[0], files if len(parts) == 1 else None)
+        except Exception:
+            self._restore_session(conv)  # Nobody saw this answer, the messages stay queued
+            raise
         ids = [conv.progress_message_id]
         conv.progress_message_id = None
+        posted()
         self.save(conv)
         for i, part in enumerate(parts[1:], start=2):
             ids.append(await self.chat.send(conv.thread_id, part, files if i == len(parts) else None))

@@ -364,3 +364,143 @@ async def test_every_way_to_another_backend_keeps_the_request_and_its_message(
         assert runs[-1]["backend"] == "second"
     conv = bot.conversations[777]
     assert conv.pending == [] and conv.status == "idle"
+
+
+# Found in review
+
+
+async def test_mentions_over_the_limit_stay_unanswered(config, chat):  # noqa: F811
+    config.answer_missed_max = 2
+    chat.channel_history[MENTION] = [mention(f"question {i}", 700 + i, 9 - i) for i in range(5)]
+    chat.active[SUPPORT] = [650]
+    chat.channel_history[650] = [in_thread(650, "An earlier post", 650, SUPPORT, minutes_ago=20, starts_thread=True)]
+    async with started(config, chat) as bot:
+        await bot.catch_up()
+        await bot.wait_idle()
+    async with started(config, chat) as bot:
+        assert bot.agent.specs == [] and 650 not in bot.conversations
+    assert [t[1] for t in chat.threads] == [703, 704]
+
+
+@pytest.mark.parametrize("broken", [820, MENTION])
+async def test_a_connection_error_costs_nobody_else_the_answer(config, chat, monkeypatch, broken):  # noqa: F811
+    await cut_short(config, chat)
+    chat.active[QUIET_FORUM] = [820, 830]
+    chat.channel_history[830] = [in_thread(830, "@Clangy help", 831, mentions_bot=True)]
+    real = chat.history
+
+    async def history(channel_id, *args):
+        if channel_id == broken:
+            raise ConnectionResetError("blip")
+        return await real(channel_id, *args)
+
+    monkeypatch.setattr(chat, "history", history)
+    async with started(config, chat):
+        assert answers(chat, 777) == answers(chat, 830) == ["Default answer."]
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("second", [False, True])
+async def test_a_restart_while_the_answer_is_posted(config, chat, monkeypatch, when, second):  # noqa: F811
+    """The repeated run answers everything still open, in the message that had or was about to get the answer."""
+    release, real = asyncio.Event(), chat.edit
+
+    async def edit(channel_id, message_id, content, files=None):
+        if content.startswith("One"):
+            if when == "after":
+                await real(channel_id, message_id, content, files)
+            await asyncio.Event().wait()
+        await real(channel_id, message_id, content, files)
+
+    monkeypatch.setattr(chat, "edit", edit)
+    async with started(config, chat, blocked(release, answer("One"))) as bot:
+        await bot.on_message(mention("first", 777))
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.sleep(0.1)
+        if second:  # Saves the conversation during the posting
+            await bot.on_message(in_thread(777, "@Clangy second", 778, MENTION, mentions_bot=True))
+    async with started(config, chat, answer("Both")) as bot:
+        asked = ["Alice: @Clangy first"] + ["Alice: @Clangy second"] * second
+        assert [request_lines(p) for p in bot.agent.prompts] == [asked]
+        assert answers(chat, 777) == ["Both"]
+        session = bot.agent.specs[0].paths.session.read_text()
+        assert session.count("@Clangy first") == 1, "the turn of the lost answer is gone"
+
+
+async def test_an_answer_discord_refuses_keeps_the_request(config, chat, monkeypatch):  # noqa: F811
+    real = chat.edit
+
+    async def edit(channel_id, message_id, content, files=None):
+        if content.startswith("One"):
+            raise RuntimeError("Discord is down")
+        await real(channel_id, message_id, content, files)
+
+    monkeypatch.setattr(chat, "edit", edit)
+    async with started(config, chat, answer("One"), answer("Two")) as bot:
+        await bot.on_message(mention("first", 777))
+        await bot.wait_idle()
+        assert chat.in_channel(777)[0].current == text.failed("Clangy")
+        await bot.on_message(in_thread(777, "@Clangy again", 778, MENTION, mentions_bot=True))
+        await bot.wait_idle()
+        assert request_lines(bot.agent.prompts[1]) == ["Alice: @Clangy first", "Alice: @Clangy again"]
+
+
+async def test_an_empty_mention_after_an_answered_request_is_new(config, chat):  # noqa: F811
+    """Someone else's question in the old thread doesn't make the old request wait again."""
+    release = asyncio.Event()
+    async with started(config, chat, answer("One"), blocked(release, answer("Two"))) as bot:
+        await bot.on_message(mention("first question", 701, 60))
+        await bot.wait_idle()
+        await bot.on_message(posted(MENTION, "chat with Carol", 702, 40))
+        await bot.on_message(in_thread(701, "@Clangy me too", 704, MENTION, author="Bob", mentions_bot=True))
+        await asyncio.sleep(0.05)
+        await bot.on_message(mention("", 705))
+        release.set()
+        await bot.wait_idle()
+        assert [t[1] for t in chat.threads] == [701, 705]
+        assert 702 not in bot.conversations[701].known
+
+
+async def test_what_a_person_answered_meanwhile_gets_no_answer(config, chat):  # noqa: F811
+    replied, threaded, own, asked = (mention(f"q{i}", 700 + i, 9 - i) for i in range(4))
+    chat.channel_history[MENTION] = [
+        *(replied, threaded, own, asked),
+        posted(MENTION, "Do this", 710, 1, author="Bob", replied_to=replied),
+        posted(MENTION, "More about it", 711, 1, replied_to=own),
+        posted(MENTION, "@Clangy help them", 712, 1, author="Bob", replied_to=asked, from_bot=True),
+    ]
+    chat.active = {MENTION: [701], SUPPORT: [720, 730]}
+    chat.channel_history |= {
+        701: [in_thread(701, "Here is how", 713, MENTION, author="Bob")],
+        720: [
+            in_thread(720, "A post", 720, SUPPORT, starts_thread=True),
+            in_thread(720, "Answered", 721, SUPPORT, author="Bob"),
+        ],
+        730: [
+            in_thread(730, "Another post", 730, SUPPORT, starts_thread=True),
+            in_thread(730, "A detail", 731, SUPPORT),
+        ],
+    }
+    async with started(config, chat) as bot:
+        assert set(bot.conversations) == {702, 703, 730}
+    async with started(config, chat) as bot:
+        assert bot.agent.specs == []
+
+
+async def test_a_queued_run_keeps_its_retries(config, chat):  # noqa: F811
+    """Only the run that was going on may have taken Clangy down."""
+    config.max_retries = 1
+    await cut_short(config, chat)
+    for _ in range(3):
+        async with started(config, chat, catch_up=False) as bot:
+            bot.agent.script = [blocked(asyncio.Event(), answer("never"))]
+            bot.hold_messages()
+            waiting = asyncio.create_task(bot.on_message(mention("innocent", 900, author="Bob")))
+            await bot.catch_up()
+            await waiting
+            await asyncio.sleep(0.05)
+            if bot.conversations[777].status == "idle":
+                break
+            assert bot.conversations[900].status == "queued" and bot.conversations[900].retries == 0
+    assert chat.in_channel(777)[0].current == text.failed("Clangy")

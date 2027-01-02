@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import discord
 import pytest
 
+from clangy.core import HistoryUnavailable
 from clangy.discord_bot import ClangyClient, DiscordChat, emoji_name, incoming
 
 
@@ -108,6 +110,22 @@ async def test_the_thread_a_message_already_has_is_used():
     create.side_effect = discord.HTTPException(response, {"code": 50013, "message": "no permission"})
     with pytest.raises(discord.HTTPException):
         await DiscordChat(client, MagicMock(), 0).create_thread(40, 777, "Help")
+
+
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("blip"), TimeoutError(), ConnectionResetError()])
+async def test_connection_errors_make_the_history_unavailable(error):
+    async def broken(**kwargs):
+        raise error
+        yield
+
+    client = MagicMock(spec=discord.Client)
+    client.get_channel.return_value = MagicMock(spec=discord.TextChannel, id=40, history=broken)
+    with pytest.raises(HistoryUnavailable):
+        await DiscordChat(client, MagicMock(), 0).history(40, None, None, None)
+    client.get_channel.return_value = None
+    client.fetch_channel.side_effect = error
+    with pytest.raises(HistoryUnavailable):
+        await DiscordChat(client, MagicMock(), 0).history(40, None, None, None)
 
 
 async def test_a_new_session_holds_messages_until_it_has_caught_up():

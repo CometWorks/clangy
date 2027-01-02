@@ -79,14 +79,14 @@ class DiscordChat:
     async def history(
         self, channel_id: int, before_id: int | None, limit: int | None, after: datetime | None
     ) -> list[IncomingMessage]:
-        channel = await self._channel(channel_id)
         assert self.client.user is not None
         before = discord.Object(before_id) if before_id else None
-        newest_first = channel.history(limit=limit, before=before, after=after, oldest_first=False)
         try:
+            channel = await self._channel(channel_id)
+            newest_first = channel.history(limit=limit, before=before, after=after, oldest_first=False)
             return [incoming(m, self.client.user) async for m in newest_first][::-1]
-        except discord.HTTPException as e:
-            raise HistoryUnavailable(f"can't read the history of channel {channel_id}: {e}") from e
+        except (discord.DiscordException, aiohttp.ClientError, OSError) as e:  # OSError includes timeouts
+            raise HistoryUnavailable(f"can't read the history of channel {channel_id}: {e!r}") from e
 
     async def thread_parent(self, thread_id: int) -> int | None:
         channel = self.client.get_channel(thread_id) or await self.client.fetch_channel(thread_id)

@@ -18,8 +18,8 @@ Clangy reads a TOML file (`--config`, default `config.toml`). `config.example.to
 | `progress_interval` | `60` | How often the progress message is checked; it's edited only when its text changes. |
 | `health_interval` | `30` | How often to check failed llama.cpp backends and retry the conversations waiting for a backend. |
 | `max_retries` | `5` | Automatic retries after waiting for a backend, counted from the last mention or answer. |
-| `answer_missed_minutes` | `30` | After a start or a lost Discord session, Clangy answers the mentions and new forum posts it missed if they aren't older than this many minutes, and repeats the runs a restart cut short. `0` turns both off. See design.md, Missed messages. |
-| `answer_missed_max` | `5` | At most this many missed messages are answered per connect, the newest ones. |
+| `answer_missed_minutes` | `30` | After a start or a lost Discord session, Clangy answers the mentions and new forum posts it missed if they aren't older than this many minutes, and repeats the runs a restart cut short. At most `1440`; `0` turns both off. See design.md, Missed messages. |
+| `answer_missed_max` | `5` | At most this many missed messages are answered per connect, the newest ones. The rest stay unanswered. |
 | `switch_margin` | `60` | A conversation moves to another backend only if that one answers sooner by this much, even after reading the whole conversation again. See design.md, Backends. |
 | `retention_days` | `30` | Conversations (all but `metrics.jsonl`) and records not touched for this long are deleted at startup. The message cache keeps two days at most. See design.md, Retention. |
 | `secret_markers` | book names, `knowledge/books` | Answers containing any of these (case-insensitive) are withheld. |
