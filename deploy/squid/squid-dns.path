@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch /etc/resolv.conf for squid
+
+[Path]
+PathChanged=/etc/resolv.conf
+
+[Install]
+WantedBy=multi-user.target

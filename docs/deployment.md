@@ -73,6 +73,16 @@ The sandbox has no network, except an optional squid on the host (`proxy = "127.
 http_port 127.0.0.1:3128
 ```
 
+squid reads the DNS servers from `/etc/resolv.conf` only when it starts or reloads. If they change later, every allowed site fails with 503 after 30 s, while other sites still get their 403. Two systemd units reload squid when the file changes:
+
+```bash
+sudo cp deploy/squid/squid-dns.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now squid-dns.path
+```
+
+To check the proxy, run `curl -sI -x 127.0.0.1:3128 https://pypi.org/` on the host.
+
 ## Deploy
 
 From a working copy with SSH access to `clangy@nas`:
