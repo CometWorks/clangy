@@ -34,8 +34,8 @@ Clangy v2 is a Python host process that connects to Discord and runs one short-l
 2. The worker picks the backend (see Backends) and waits for a slot on it. The progress message shows the ETA (see Progress and ETA).
 3. The host snapshots the pi session file, refreshes the work folder links (`attachments`, `store/*`, `guide`, the game's knowledge), writes pi's `models.json` and `settings.json`, and opens the host socket.
 4. pi runs in firejail with `--mode json --print --session <file>`. The prompt is a `[host]` timestamp line, then every queued message as `Name: text` plus attachment notes, and `[reactions: 🙏 1]` when it has reactions. Custom emojis in the text become `:name:`. In forums, notes give the post's title and tags when the model hasn't seen them yet or they changed: the title is often the question itself, and the tags name the product, like Magnetar for a dedicated server.
-5. On success the queued messages are dropped, the answer replaces the progress message, and parts over 2000 characters go into follow-up messages. Every answer ends with the fixed mention reminder. Some models write the conversation out again before their answer. When an answer starts with one of Clangy's earlier answers (40 characters or more), the host cuts that and any further copied answers and `Name: text` lines that follow, and puts the shortened answer into the pi session too, since later answers would copy the copy. An answer that is only a copy is posted as it is.
-6. On a timeout, backend failure or other failure the session file is restored from the snapshot, so partial output never reaches the next run, and the queued messages stay queued.
+5. On success the answer replaces the progress message. Once that is posted, the queued messages are dropped. Parts over 2000 characters go into follow-up messages. Every answer ends with the fixed mention reminder. Some models write the conversation out again before their answer. When an answer starts with one of Clangy's earlier answers (40 characters or more), the host cuts that and any further copied answers and `Name: text` lines that follow, and puts the shortened answer into the pi session too, since later answers would copy the copy. An answer that is only a copy is posted as it is.
+6. On a timeout, backend failure or other failure, or when Discord refuses the answer, the session file is restored from the snapshot, so partial output never reaches the next run, and the queued messages stay queued.
 
 ### When Clangy responds
 
@@ -152,7 +152,7 @@ A model's refusal (Claude's `stop_reason` `refusal`) isn't a backend failure. Th
 
 A model that uses up `max_tokens` before it writes any answer text (pi's `stopReason` `length`, typically a thinking model that is still thinking) is treated the same way, except that any other available backend can take over, the most preferred first. The backend isn't marked failed.
 
-Only runs after such a wait are retries. They count up to `max_retries` from the last mention or answer. After the last failure Clangy asks the user to mention it, and there are no more automatic retries. The conversations to retry come from the persisted state, so this also works across restarts.
+Only runs after such a wait, and repeats of runs a restart cut short, are retries. They count up to `max_retries` from the last mention or answer. After the last failure Clangy asks the user to mention it, and there are no more automatic retries. The conversations to retry come from the persisted state, so this also works across restarts.
 
 A llama.cpp slot owned by a conversation that moved away is simply taken over by the next one.
 
@@ -306,7 +306,7 @@ The host socket is bound through `/proc/self/fd/<dir fd>/host.sock` and pi conne
 
 ## Persisted state
 
-`<data_dir>/messages.sqlite` caches the messages of Clangy's channels (see Context and the message cache). `<data_dir>/python/<hash>/` holds the sandboxes' Python environment (see Sandbox). `<data_dir>/outbox/` holds the developers' posts, queued, `sent/` and `failed/` (see Posts from the developers).
+`<data_dir>/messages.sqlite` caches the messages of Clangy's channels (see Context and the message cache) and keeps the ids of missed messages that stay unanswered (see Missed messages). `<data_dir>/python/<hash>/` holds the sandboxes' Python environment (see Sandbox). `<data_dir>/outbox/` holds the developers' posts, queued, `sent/` and `failed/` (see Posts from the developers).
 
 `<data_dir>/conversations/<thread id>/`:
 
