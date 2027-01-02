@@ -1,9 +1,12 @@
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import discord
+import pytest
 
-from clangy.discord_bot import emoji_name, incoming
+from clangy.core import HistoryUnavailable
+from clangy.discord_bot import ClangyClient, DiscordChat, emoji_name, incoming
 
 
 def make_message(channel, author_id: int = 5, mentions=(), role_mentions=()) -> MagicMock:
@@ -69,6 +72,70 @@ def test_a_ping_of_the_bots_role_mentions_the_bot():
     channel = MagicMock(spec=discord.TextChannel, id=40)
     assert incoming(make_message(channel, role_mentions=[77]), bot).mentions_bot
     assert not incoming(make_message(channel, role_mentions=[78]), bot).mentions_bot
+
+
+def test_bots_and_webhooks_are_marked():
+    bot = MagicMock(spec=discord.ClientUser, id=99)
+    message = make_message(MagicMock(spec=discord.TextChannel, id=40))
+    message.author.bot, message.webhook_id = False, None
+    assert not incoming(message, bot).from_bot
+    message.webhook_id = 5
+    assert incoming(message, bot).from_bot
+    message.author.bot, message.webhook_id = True, None
+    assert incoming(message, bot).from_bot
+
+
+async def test_active_threads_are_those_with_a_recent_message():
+    since = datetime(2026, 10, 3, tzinfo=timezone.utc)
+    now = discord.utils.time_snowflake(since)
+    forum = MagicMock(spec=discord.ForumChannel, id=10)
+    forum.threads = [
+        MagicMock(id=now - 9, last_message_id=now + 1),
+        MagicMock(id=now - 8, last_message_id=now - 7),
+        MagicMock(id=now + 5, last_message_id=None),
+    ]
+    client = MagicMock(spec=discord.Client)
+    client.get_channel.return_value = forum
+    assert await DiscordChat(client, MagicMock(), 0).active_threads(10, since) == [now - 9, now + 5]
+
+
+async def test_the_thread_a_message_already_has_is_used():
+    channel = MagicMock(spec=discord.TextChannel, id=40)
+    create = channel.get_partial_message.return_value.create_thread = AsyncMock()
+    client = MagicMock(spec=discord.Client)
+    client.get_channel.return_value = channel
+    response = MagicMock(status=400, reason="Bad Request")
+    create.side_effect = discord.HTTPException(response, {"code": 160004, "message": "exists"})
+    assert await DiscordChat(client, MagicMock(), 0).create_thread(40, 777, "Help") == 777
+    create.side_effect = discord.HTTPException(response, {"code": 50013, "message": "no permission"})
+    with pytest.raises(discord.HTTPException):
+        await DiscordChat(client, MagicMock(), 0).create_thread(40, 777, "Help")
+
+
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("blip"), TimeoutError(), ConnectionResetError()])
+async def test_connection_errors_make_the_history_unavailable(error):
+    async def broken(**kwargs):
+        raise error
+        yield
+
+    client = MagicMock(spec=discord.Client)
+    client.get_channel.return_value = MagicMock(spec=discord.TextChannel, id=40, history=broken)
+    with pytest.raises(HistoryUnavailable):
+        await DiscordChat(client, MagicMock(), 0).history(40, None, None, None)
+    client.get_channel.return_value = None
+    client.fetch_channel.side_effect = error
+    with pytest.raises(HistoryUnavailable):
+        await DiscordChat(client, MagicMock(), 0).history(40, None, None, None)
+
+
+async def test_a_new_session_holds_messages_until_it_has_caught_up():
+    client = MagicMock(spec=ClangyClient)
+    client.core = MagicMock(catch_up=AsyncMock())
+    await ClangyClient.on_connect(client)
+    client.core.hold_messages.assert_called_once_with()
+    client.core.catch_up.assert_not_called()
+    await ClangyClient.on_ready(client)
+    client.core.catch_up.assert_awaited_once_with()
 
 
 def test_channel_message_from_self():

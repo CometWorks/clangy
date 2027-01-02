@@ -42,7 +42,8 @@ def status(host):
             return []
 
 if proxy_socket:
-    result["proxy reachable"] = status("pypi.org") != []
+    if check_proxy_reachable:
+        result["proxy reachable"] = status("pypi.org") != []
     result["proxy blocks other sites"] = status("example.com") != [b"200"]
 print(json.dumps(result))
 """
@@ -78,7 +79,12 @@ class ConsoleChat:
 
 
 async def probe_sandbox(
-    config: Config, config_path: Path, base: Path, network: bool = True, timeout: float = 30
+    config: Config,
+    config_path: Path,
+    base: Path,
+    network: bool = True,
+    timeout: float = 30,
+    proxy_reachable: bool = True,
 ) -> dict[str, bool]:
     """Runs a probe script instead of pi through the same sandbox command line."""
     work = base / "probe" / "work"
@@ -92,8 +98,9 @@ async def probe_sandbox(
     readable = [p.resolve() for p in sources]
     proxy_socket = str(RunPaths(work).proxy_socket.relative_to(work)) if config.sandbox.proxy else None
     code = (
-        f"work, hidden, readable, proxy_socket, check_network, timeout = {str(work)!r}, {hidden!r}, "
-        f"{[str(p) for p in readable]!r}, {proxy_socket!r}, {network!r}, {timeout!r}\n{PROBE}"
+        "work, hidden, readable, proxy_socket, check_network, timeout, check_proxy_reachable = "
+        f"{str(work)!r}, {hidden!r}, {[str(p) for p in readable]!r}, {proxy_socket!r}, {network!r}, {timeout!r}, "
+        f"{proxy_reachable!r}\n{PROBE}"
     )
     sandbox = config.sandbox.model_copy(update={"pi_command": ["python3", "-c", code]})
     spec = RunSpec(paths=RunPaths(work), backend=config.backends[0], sandbox=sandbox, prompt="", read_only=readable)
@@ -176,10 +183,11 @@ async def sandbox_problems(config: Config, config_path: Path) -> list[str]:
     """Sandbox properties that don't hold. firejail runs programs unsandboxed when it detects a container."""
     base = config.data_dir / "check" / "startup"
     shutil.rmtree(base, ignore_errors=True)
-    results = await probe_sandbox(config, config_path, base)
+    # An unreachable proxy only breaks downloads, and finding out can take the whole timeout while Clangy is offline.
+    # A proxy that lets anything through is a leak.
+    results = await probe_sandbox(config, config_path, base, proxy_reachable=False)
     shutil.rmtree(base, ignore_errors=True)
-    # An unreachable proxy only breaks downloads; a proxy that lets anything through is a leak
-    return [name for name, passed in results.items() if not passed and name != "proxy reachable"]
+    return [name for name, passed in results.items() if not passed]
 
 
 def main(config: Config, config_path: Path) -> None:

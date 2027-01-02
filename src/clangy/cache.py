@@ -21,6 +21,10 @@ create table if not exists messages (
     reply_to integer
 );
 create index if not exists messages_channel on messages (channel_id, created);
+create table if not exists passed_over (
+    id integer primary key,
+    created text not null
+);
 """
 
 
@@ -76,8 +80,17 @@ class MessageCache:
             messages.append(msg)
         return messages
 
+    def pass_over(self, msg: IncomingMessage) -> None:
+        """Remembers that a missed message gets no answer, also after the next connect or restart."""
+        with self.db:
+            self.db.execute("insert or ignore into passed_over values (?, ?)", (msg.id, _utc(msg.created)))
+
+    def passed_over(self, message_id: int) -> bool:
+        return self.db.execute("select 1 from passed_over where id = ?", (message_id,)).fetchone() is not None
+
     def prune(self, older_than: datetime) -> None:
         with self.db:
+            self.db.execute("delete from passed_over where created < ?", (_utc(older_than),))
             self.db.execute("delete from messages where created < ?", (_utc(older_than),))
 
 

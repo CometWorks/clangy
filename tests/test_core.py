@@ -846,7 +846,7 @@ async def test_known_thread_reads_the_messages_it_never_had(config, chat):
     await second.load()
     await second.on_message(message(1170, "@Clangy check the code", parent_id=QUIET_FORUM, id=1173, mentions_bot=True))
     await second.wait_idle()
-    lines = [line for line in agent.prompts[0].splitlines() if not line.startswith("[host] 2026")]
+    lines = [line for line in agent.prompts[0].splitlines() if not line.startswith("[host] 20")]
     assert lines == [
         "[host] Earlier messages, for reference only. Don't answer them; "
         "use them only where the messages after them refer to them:",

@@ -24,6 +24,22 @@ async def test_probe_checks_the_proxy(tmp_path, squid):
     assert not results["proxy blocks other sites"]
 
 
+async def test_start_doesnt_wait_for_an_unreachable_site(tmp_path, squid, monkeypatch):
+    """The proxy may take its whole timeout to reach a site; only the check whether it filters matters at the start."""
+    from clangy import check
+    from clangy.config import SandboxConfig
+
+    monkeypatch.setattr(check, "PROBE", check.PROBE.replace('("1.1.1.1", 53)', '("127.0.0.1", 1)'))
+    sandbox = SandboxConfig(firejail=False, path="/usr/bin:/bin", proxy=f"127.0.0.1:{squid.port}")
+    config = Config(
+        data_dir=tmp_path, backends=[BackendConfig(name="b", url="http://x/v1", model="m")], sandbox=sandbox
+    )
+    assert "proxy blocks other sites" not in await sandbox_problems(config, tmp_path / "config.toml")
+    assert squid.requests == ["example.com:443"]
+    squid.allowed.add("example.com")
+    assert "proxy blocks other sites" in await sandbox_problems(config, tmp_path / "config.toml")
+
+
 async def test_silent_proxy_is_unreachable_not_a_broken_probe(tmp_path):
     """At boot the proxy can't reach out yet; the probe must say so instead of crashing."""
     import socket

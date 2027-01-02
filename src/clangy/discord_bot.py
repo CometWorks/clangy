@@ -14,6 +14,8 @@ from clangy.core import Attachment, Clangy, HistoryUnavailable, IncomingMessage
 log = logging.getLogger(__name__)
 
 NO_PINGS = discord.AllowedMentions.none()
+THREAD_EXISTS = 160004
+"""Discord's error code for starting a second thread from a message."""
 
 
 class DiscordChat:
@@ -30,6 +32,11 @@ class DiscordChat:
     async def _channel(self, channel_id: int) -> discord.abc.Messageable:
         channel = self.client.get_channel(channel_id) or await self.client.fetch_channel(channel_id)
         assert isinstance(channel, discord.abc.Messageable)
+        return channel
+
+    async def _channel_or_forum(self, channel_id: int) -> discord.TextChannel | discord.ForumChannel:
+        channel = self.client.get_channel(channel_id) or await self.client.fetch_channel(channel_id)
+        assert isinstance(channel, (discord.TextChannel, discord.ForumChannel))
         return channel
 
     async def send(
@@ -55,20 +62,31 @@ class DiscordChat:
     async def create_thread(self, channel_id: int, message_id: int, name: str) -> int:
         channel = await self._channel(channel_id)
         assert isinstance(channel, discord.TextChannel)
-        thread = await channel.get_partial_message(message_id).create_thread(name=name[:100])
+        try:
+            thread = await channel.get_partial_message(message_id).create_thread(name=name[:100])
+        except discord.HTTPException as e:
+            if e.code != THREAD_EXISTS:
+                raise
+            return message_id  # A thread has the id of the message it starts from
         return thread.id
+
+    async def active_threads(self, channel_id: int, since: datetime) -> list[int]:
+        channel = await self._channel_or_forum(channel_id)
+        # Discord sends the active threads on every connect, and a new message reopens an archived one
+        oldest = discord.utils.time_snowflake(since)
+        return [t.id for t in channel.threads if (t.last_message_id or t.id) >= oldest]
 
     async def history(
         self, channel_id: int, before_id: int | None, limit: int | None, after: datetime | None
     ) -> list[IncomingMessage]:
-        channel = await self._channel(channel_id)
         assert self.client.user is not None
         before = discord.Object(before_id) if before_id else None
-        newest_first = channel.history(limit=limit, before=before, after=after, oldest_first=False)
         try:
+            channel = await self._channel(channel_id)
+            newest_first = channel.history(limit=limit, before=before, after=after, oldest_first=False)
             return [incoming(m, self.client.user) async for m in newest_first][::-1]
-        except discord.HTTPException as e:
-            raise HistoryUnavailable(f"can't read the history of channel {channel_id}: {e}") from e
+        except (discord.DiscordException, aiohttp.ClientError, OSError) as e:  # OSError includes timeouts
+            raise HistoryUnavailable(f"can't read the history of channel {channel_id}: {e!r}") from e
 
     async def thread_parent(self, thread_id: int) -> int | None:
         channel = self.client.get_channel(thread_id) or await self.client.fetch_channel(thread_id)
@@ -148,6 +166,7 @@ def incoming(message: discord.Message, bot: discord.ClientUser) -> IncomingMessa
         created=message.created_at,
         mentions_bot=bot in message.mentions or role is not None and role.id in message.raw_role_mentions,
         from_self=message.author.id == bot.id,
+        from_bot=message.author.bot or message.webhook_id is not None,
         # The starter message of a forum post has the same id as the thread
         starts_thread=in_thread and message.id == channel.id,
         thread_name=channel.name if in_thread else "",
@@ -173,6 +192,11 @@ class ClangyClient(discord.Client):
         self.loop.create_task(self.core.monitor_backends())
         self.loop.create_task(self.core.watch_outbox())
         self.loop.create_task(self.core.watch_tracker())
+
+    async def on_connect(self) -> None:
+        assert self.core is not None
+        # A new session, its messages wait for the catch-up in on_ready. A resumed session gets the missed events.
+        self.core.hold_messages()
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s", self.user)
