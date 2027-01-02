@@ -1,0 +1,7 @@
+[Unit]
+Description=Let squid read the DNS servers again after /etc/resolv.conf changed
+After=squid.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-reload-or-restart squid.service
